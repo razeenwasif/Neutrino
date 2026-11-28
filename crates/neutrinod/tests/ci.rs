@@ -710,3 +710,121 @@ async fn backfill_scheduler_runs_small_job_behind_blocked_large_job() {
 
     stop.send(()).ok();
 }
+
+#[tokio::test]
+async fn per_job_paths_and_opt_in_provenance_memoization() {
+    unsafe { std::env::set_var("NEUTRINO_HOOK_EXE", env!("CARGO_BIN_EXE_neutrinod")) };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sock = root.join("s.sock");
+    let options = neutrinod::Options {
+        role: neutrinod::Role::Server,
+        remote_port: None,
+        advertise: false,
+        ci: neutrinod::ci::CiOptions {
+            runner: neutrinod::ci::Runner::Local(Default::default()),
+            cpus: 4,
+            memory_mib: 4096,
+            minute: Duration::from_secs(1),
+            ..Default::default()
+        },
+        vault: neutrino_vault::KeyStore::File(root.join("vault.key")),
+        ..Default::default()
+    };
+    let daemon = neutrinod::Daemon::with(&root.join("server"), options).unwrap();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel();
+    let d = Arc::clone(&daemon);
+    let s = sock.clone();
+    tokio::spawn(async move {
+        neutrinod::serve(d, &s, async {
+            let _ = stop_rx.await;
+        })
+        .await
+        .unwrap()
+    });
+    while !sock.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let hosted = match call(&sock, Request::CreateHosted { name: "app".into(), description: None }).await {
+        Response::Repo(r) => r,
+        other => panic!("{other:?}"),
+    };
+
+    // Repo CI setting defaults to memoize = false.
+    match call(&sock, Request::GetCiSettings { repo: hosted.id.clone() }).await {
+        Response::CiSettings(cs) => assert!(!cs.memoize),
+        other => panic!("{other:?}"),
+    }
+
+    let wc = root.join("wc");
+    std::fs::create_dir_all(wc.join(".neutrino/workflows")).unwrap();
+    std::fs::create_dir_all(wc.join("src")).unwrap();
+    std::fs::create_dir_all(wc.join("docs")).unwrap();
+    git(&wc, &["init", "-q", "-b", "main"]);
+    let marker = root.join("exec_counter.txt");
+    let wf = format!(
+        "on: push\njobs:\n  code:\n    image: alpine:3.20\n    paths: ['src/**']\n    steps:\n      - run: echo ran >> {marker}\n  docs:\n    image: alpine:3.20\n    paths: ['docs/**']\n    steps:\n      - run: echo docs\n  secret_job:\n    image: alpine:3.20\n    memoize: true\n    env:\n      TOKEN: '${{{{ secrets.API_TOKEN }}}}'\n    steps:\n      - run: echo secret\n",
+        marker = marker.display()
+    );
+    std::fs::write(wc.join(".neutrino/workflows/ci.yml"), wf).unwrap();
+    std::fs::write(wc.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::write(wc.join("docs/readme.md"), "hi\n").unwrap();
+    git(&wc, &["add", "."]);
+    git(&wc, &["commit", "-q", "-m", "initial"]);
+    git(&wc, &["remote", "add", "origin", &hosted.path]);
+    assert!(push(&wc, &["push", "-q", "origin", "main"]).await.0);
+
+    let r1 = runs(&sock, &hosted.id).await[0].id;
+    let d1 = finished(&sock, &hosted.id, r1).await;
+    assert_eq!(d1.run.state, RunState::Success);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+    assert!(job(&d1, "code").memoized_from_job.is_none());
+
+    // Push modifying only docs/readme.md: `code` job skipped by per-job `paths: ['src/**']`.
+    std::fs::write(wc.join("docs/readme.md"), "updated docs\n").unwrap();
+    git(&wc, &["add", "."]);
+    git(&wc, &["commit", "-q", "-m", "docs only"]);
+    assert!(push(&wc, &["push", "-q", "origin", "main"]).await.0);
+    let r2 = runs(&sock, &hosted.id).await[0].id;
+    let d2 = finished(&sock, &hosted.id, r2).await;
+    assert_eq!(job(&d2, "code").state, RunState::Skipped);
+    assert_eq!(job(&d2, "docs").state, RunState::Success);
+
+    // Rerun r1 while repo memoize = false -> default does NOT memoize; `code` runs again.
+    let r3 = match call(&sock, Request::RerunRun { repo: hosted.id.clone(), id: r1 }).await {
+        Response::Run(d) => d.run.id,
+        other => panic!("{other:?}"),
+    };
+    let d3 = finished(&sock, &hosted.id, r3).await;
+    assert_eq!(d3.run.state, RunState::Success);
+    assert!(job(&d3, "code").memoized_from_job.is_none());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 2);
+
+    // Enable repo-level memoization -> rerun r1 hits verified provenance for `code`, NOT `secret_job`.
+    match call(&sock, Request::SetCiSettings { repo: hosted.id.clone(), memoize: true }).await {
+        Response::CiSettings(cs) => assert!(cs.memoize),
+        other => panic!("{other:?}"),
+    }
+    let r4 = match call(&sock, Request::RerunRun { repo: hosted.id.clone(), id: r1 }).await {
+        Response::Run(d) => d.run.id,
+        other => panic!("{other:?}"),
+    };
+    let d4 = finished(&sock, &hosted.id, r4).await;
+    assert_eq!(d4.run.state, RunState::Success);
+    assert!(job(&d4, "code").memoized_from_job.is_some(), "expected code to memoize: {:?}", job(&d4, "code"));
+    assert!(job(&d4, "secret_job").memoized_from_job.is_none(), "secret job must never memoize");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 2);
+
+    // Tampering provenance signature rejects memoization and forces full execution.
+    let store = neutrino_store::Store::open(&root.join("server/neutrino.db")).unwrap();
+    store.tamper_provenance_signature(&hosted.id, &d1.run.sha).unwrap();
+    let r5 = match call(&sock, Request::RerunRun { repo: hosted.id.clone(), id: r1 }).await {
+        Response::Run(d) => d.run.id,
+        other => panic!("{other:?}"),
+    };
+    let d5 = finished(&sock, &hosted.id, r5).await;
+    assert!(job(&d5, "code").memoized_from_job.is_none(), "tampered provenance must force execution");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 3);
+
+    stop.send(()).ok();
+}

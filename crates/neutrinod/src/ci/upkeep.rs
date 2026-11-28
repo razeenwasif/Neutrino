@@ -35,7 +35,7 @@ impl Daemon {
                         continue;
                     }
                     let _ = store.set_schedule_mark(&repo.id, &file, line, minute);
-                    match self.create_run(&repo.id, &file, Ok(wf.clone()), "schedule", Some(&branch), &sha, None) {
+                    match self.create_run(&repo.id, &file, Ok(wf.clone()), "schedule", Some(&branch), &sha, None, None) {
                         Ok(id) => started.push(id),
                         Err(e) => eprintln!("can't start scheduled {file} in {}: {e:#}", repo.id),
                     }
@@ -97,6 +97,9 @@ impl Daemon {
         }
         if let Some(cache) = &ci.checkout_cache {
             let _ = cache.prune(2 * 1024 * 1024 * 1024, 20);
+        }
+        if let Some(nc) = &ci.nexus_cache {
+            let _ = nc.prune(1024 * 1024 * 1024, 20);
         }
         let teardown_dir = self.state_dir.join("teardown");
         if let Ok(entries) = std::fs::read_dir(&teardown_dir) {

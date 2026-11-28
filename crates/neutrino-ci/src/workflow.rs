@@ -128,6 +128,12 @@ pub struct Job {
     pub setup: Vec<Step>,
     /// Guest-local sparse ext4 build-cache disk (`/dev/vdc` -> `/cache`). Default: `Auto`.
     pub cache_disk: CacheDisk,
+    /// Optional per-job changed-path include filters (`paths:`).
+    pub paths: Vec<String>,
+    /// Optional per-job changed-path exclude filters (`paths-ignore:`).
+    pub paths_ignore: Vec<String>,
+    /// Opt-in content-addressed Wave 5A provenance memoization (`None` inherits workflow/repo default `false`).
+    pub memoize: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,6 +205,8 @@ pub struct Workflow {
     pub timeout_snapshot: bool,
     /// Workflow-wide retention override for frozen failure snapshots (`1..=90`).
     pub snapshot_retention_days: Option<u32>,
+    /// Workflow-wide opt-in memoization override (`None` inherits repo setting, default `false`).
+    pub memoize: Option<bool>,
     /// Keys Neutrino read but doesn't act on yet.
     pub warnings: Vec<String>,
 }
@@ -273,6 +281,14 @@ fn boolean(v: Option<&Yaml>, what: &str) -> Result<bool, Error> {
     match v {
         None | Some(Yaml::Null) => Ok(false),
         Some(Yaml::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::new(format!("{what} must be true or false"))),
+    }
+}
+
+fn opt_boolean(v: Option<&Yaml>, what: &str) -> Result<Option<bool>, Error> {
+    match v {
+        None | Some(Yaml::Null) => Ok(None),
+        Some(Yaml::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(Error::new(format!("{what} must be true or false"))),
     }
 }
@@ -704,7 +720,7 @@ fn job(
         if ![
             "name", "runs-on", "image", "resources", "timeout-minutes", "idle-timeout-minutes", "needs", "if", "env", "strategy", "continue-on-error", "steps",
             "environment", "concurrency", "cache", "artifacts", "services", "nexus", "snapshot-on-fail", "timeout-snapshot", "snapshot-retention-days",
-            "warm-cache", "setup", "cache-disk",
+            "warm-cache", "setup", "cache-disk", "paths", "paths-ignore", "memoize",
         ]
         .contains(&k.as_str())
         {
@@ -752,6 +768,12 @@ fn job(
     if let Some(n) = &name {
         expr::check(n).map_err(|e| Error::new(format!("jobs.{id}.name: {e}")))?;
     }
+    let paths = strings(key(m, "paths"), &format!("jobs.{id}.paths"))?;
+    let paths_ignore = strings(key(m, "paths-ignore"), &format!("jobs.{id}.paths-ignore"))?;
+    if !paths.is_empty() && !paths_ignore.is_empty() {
+        return Err(Error::new(format!("jobs.{id}: use paths or paths-ignore, not both")));
+    }
+    let memoize = opt_boolean(key(m, "memoize"), &format!("jobs.{id}.memoize"))?;
     Ok(Job {
         id: id.to_string(),
         name,
@@ -790,6 +812,9 @@ fn job(
         warm_cache: warm_cache(key(m, "warm-cache"), id)?,
         setup: setup_steps(key(m, "setup"), id)?,
         cache_disk: cache_disk(key(m, "cache-disk"), id)?,
+        paths,
+        paths_ignore,
+        memoize,
     })
 }
 
@@ -807,7 +832,7 @@ impl Workflow {
             let k = text(k).unwrap_or_default();
             if ![
                 "name", "on", "env", "jobs", "run-name", "permissions", "defaults", "concurrency", "snapshot-on-fail", "timeout-snapshot",
-                "snapshot-retention-days",
+                "snapshot-retention-days", "memoize",
             ]
             .contains(&k.as_str())
             {
@@ -820,6 +845,7 @@ impl Workflow {
         let default_snapshot_on_fail = boolean(key(m, "snapshot-on-fail"), "snapshot-on-fail")?;
         let default_timeout_snapshot = boolean(key(m, "timeout-snapshot"), "timeout-snapshot")?;
         let default_snapshot_retention = retention_days(key(m, "snapshot-retention-days"), "snapshot-retention-days")?;
+        let memoize = opt_boolean(key(m, "memoize"), "memoize")?;
         let Some(Yaml::Mapping(jobs_yaml)) = key(m, "jobs") else { return Err(Error::new("a workflow needs jobs:")) };
         let mut jobs = Vec::new();
         for (k, v) in jobs_yaml {
@@ -862,6 +888,7 @@ impl Workflow {
             snapshot_on_fail: default_snapshot_on_fail,
             timeout_snapshot: default_timeout_snapshot,
             snapshot_retention_days: default_snapshot_retention,
+            memoize,
             warnings,
         })
     }

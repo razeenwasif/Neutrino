@@ -11,6 +11,7 @@
 pub(crate) mod build_cache;
 mod checkout_cache;
 pub mod nexus;
+pub mod pool;
 pub mod runner;
 mod upkeep;
 mod vault;
@@ -66,6 +67,8 @@ pub struct CiOptions {
     pub host: Option<Local>,
     /// `runs-on: nexus`: jobs sent to the Nexus coordinator.
     pub nexus: Option<nexus::Nexus>,
+    /// Multi-Mac Graviton CI overflow workers (`none`, `auto`, or host list).
+    pub graviton_workers: pool::WorkerMode,
 }
 
 impl std::fmt::Debug for CiOptions {
@@ -115,6 +118,7 @@ impl Default for CiOptions {
             snapshot_quota_mib: 10 * 1024,
             host: None,
             nexus: None,
+            graviton_workers: pool::WorkerMode::None,
         }
     }
 }
@@ -136,6 +140,8 @@ pub struct Ci {
     wake: Notify,
     started: AtomicBool,
     pub(crate) checkout_cache: Option<Arc<checkout_cache::CheckoutCache>>,
+    pub(crate) nexus_cache: Option<Arc<nexus::NexusSnapshotCache>>,
+    pub(crate) pool: Option<Arc<pool::GravitonPool>>,
     workflow_cache: Mutex<HashMap<(String, String, String), Arc<Workflow>>>,
     first_blocked_since: Mutex<HashMap<i64, Instant>>,
     teardown_sem: Arc<Semaphore>,
@@ -154,6 +160,8 @@ impl Ci {
             wake: Notify::new(),
             started: AtomicBool::new(false),
             checkout_cache: None,
+            nexus_cache: None,
+            pool: None,
             workflow_cache: Mutex::new(HashMap::new()),
             first_blocked_since: Mutex::new(HashMap::new()),
             teardown_sem: Arc::new(Semaphore::new(4)),
@@ -162,8 +170,17 @@ impl Ci {
     }
 
     pub fn with_state_dir(options: CiOptions, state_dir: &Path) -> Self {
+        let pool = match pool::GravitonPool::load_default(&options.graviton_workers) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("couldn't load Graviton worker pool: {e:#}");
+                None
+            }
+        };
         let mut ci = Self::new(options);
         ci.checkout_cache = Some(Arc::new(checkout_cache::CheckoutCache::new(state_dir.join("checkouts"))));
+        ci.nexus_cache = Some(Arc::new(nexus::NexusSnapshotCache::new(state_dir.join("nexus-cache"))));
+        ci.pool = pool;
         ci
     }
 
@@ -247,7 +264,17 @@ impl Daemon {
     /// Create one run of a workflow. A workflow that doesn't parse becomes a
     /// failed run that says why.
     #[allow(clippy::too_many_arguments)]
-    fn create_run(&self, repo: &str, file: &str, parsed: Result<Workflow, neutrino_ci::Error>, event: &str, branch: Option<&str>, sha: &str, pull: Option<u32>) -> Result<i64> {
+    fn create_run(
+        &self,
+        repo: &str,
+        file: &str,
+        parsed: Result<Workflow, neutrino_ci::Error>,
+        event: &str,
+        branch: Option<&str>,
+        sha: &str,
+        pull: Option<u32>,
+        changed: Option<&[String]>,
+    ) -> Result<i64> {
         let store = self.store()?;
         let mut new = NewRun {
             repo: repo.into(),
@@ -330,6 +357,28 @@ impl Daemon {
             })
             .collect();
         let id = store.create_run(&new, &jobs)?;
+        if let Some(files) = changed
+            && wf.jobs.iter().any(|j| !j.paths.is_empty() || !j.paths_ignore.is_empty())
+        {
+            if let Ok(detail) = store.run_detail(id) {
+                let mut any_skipped = false;
+                for rj in &detail.jobs {
+                    let jid = planned.iter().find(|p| p.key == rj.key).map(|p| p.job_id.as_str()).unwrap_or(&rj.key);
+                    if let Some(def) = wf.jobs.iter().find(|j| j.id == jid)
+                        && (!def.paths.is_empty() || !def.paths_ignore.is_empty())
+                        && !neutrino_ci::paths_match(files, &def.paths, &def.paths_ignore)
+                    {
+                        let _ = store.finish_job(rj.id, RunState::Skipped, Some("skipped by paths filter"));
+                        let (_, log_path) = self.job_paths(id, &rj.key);
+                        write_note_sync(&log_path, "skipped: changed files did not match job paths filter");
+                        any_skipped = true;
+                    }
+                }
+                if any_skipped {
+                    let _ = store.settle_run(id);
+                }
+            }
+        }
         // A new run in a group that cancels in progress stops the ones before it.
         if let Some((g, true)) = &group {
             for older in store.runs_in_group(repo, g, id)?.into_iter().filter(|o| *o < id) {
@@ -378,7 +427,7 @@ impl Daemon {
                 Err(_) if matches!(event, Event::Dispatch { .. }) => continue,
                 _ => {}
             }
-            match self.create_run(repo_id, &file, parsed, event.kind(), branch, event.sha(), pull) {
+            match self.create_run(repo_id, &file, parsed, event.kind(), branch, event.sha(), pull, changed) {
                 Ok(id) => ids.push(id),
                 Err(e) => eprintln!("can't create a run of {file} in {repo_id}: {e:#}"),
             }
@@ -403,7 +452,7 @@ impl Daemon {
         if !wf.on.dispatch {
             bail!("{name} can't be started by hand; add workflow_dispatch to its on:");
         }
-        let id = self.create_run(repo_id, &name, Ok(wf), "workflow_dispatch", Some(branch), &sha, None)?;
+        let id = self.create_run(repo_id, &name, Ok(wf), "workflow_dispatch", Some(branch), &sha, None, None)?;
         self.runs_changed(repo_id);
         ci.wake.notify_one();
         Ok(id)
@@ -422,7 +471,7 @@ impl Daemon {
             .find(|(n, _)| *n == old.workflow)
             .map(|(_, p)| p)
             .with_context(|| format!("{} isn't in that commit any more", old.workflow))?;
-        let new = self.create_run(repo_id, &old.workflow, parsed, &old.event, old.branch.as_deref(), &old.sha, old.pull)?;
+        let new = self.create_run(repo_id, &old.workflow, parsed, &old.event, old.branch.as_deref(), &old.sha, old.pull, None)?;
         self.runs_changed(repo_id);
         ci.wake.notify_one();
         Ok(new)
@@ -593,6 +642,9 @@ impl Daemon {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
                 if last_reap.elapsed() >= Duration::from_secs(60) {
+                    if let Some(pool) = &this.ci.as_ref().expect("checked").pool {
+                        pool.refresh_health().await;
+                    }
                     this.reap().await;
                     last_reap = Instant::now();
                     let t = Arc::clone(&this);
@@ -608,8 +660,15 @@ impl Daemon {
         let ci = self.ci.as_ref().expect("server");
         for (job, container, attempt) in store.running_jobs().unwrap_or_default() {
             if !container.is_empty() {
-                ci.options.runner.stop(&container).await;
-                ci.options.runner.remove(&container).await;
+                if let Some((host, cid)) = pool::split_remote_container_id(&container) {
+                    if let Some(w) = ci.pool.as_ref().and_then(|p| p.worker(host)) {
+                        w.stop(cid).await;
+                        w.remove(cid).await;
+                    }
+                } else {
+                    ci.options.runner.stop(&container).await;
+                    ci.options.runner.remove(&container).await;
+                }
             }
             let Ok(j) = store.job(job) else { continue };
             let (_, log) = self.job_paths(j.run, &j.key);
@@ -644,6 +703,11 @@ impl Daemon {
                 ci.options.runner.stop(&c.id).await;
                 ci.options.runner.remove(&c.id).await;
             }
+        }
+        if let Some(pool) = &ci.pool {
+            let mut active_set: HashSet<String> = live.into_iter().collect();
+            active_set.extend(reaping);
+            pool.reap_orphans(&active_set, &pending_names).await;
         }
         let dir = self.runs_dir();
         let active_runs: Vec<i64> = {
@@ -699,6 +763,7 @@ impl Daemon {
             cpus: u32,
             memory_mib: u64,
             est_dur_secs: u64,
+            input_digest: Option<String>,
         }
 
         let queued = store.queued_jobs()?;
@@ -815,6 +880,29 @@ impl Daemon {
                 self.settled(q.run, &run.repo);
                 continue;
             }
+            let repo_memoize = store.get_repo_ci_memoize(&run.repo).unwrap_or(false);
+            let memoize_enabled = def.memoize.or(wf.memoize).unwrap_or(repo_memoize);
+            let input_digest = if job_is_memoizable(&def, &wf, true) {
+                let eff_image = def.image.as_deref().map(|i| expr::interpolate(i, &cx).unwrap_or_else(|_| i.to_string())).unwrap_or_default();
+                let digest = self.compute_job_input_digest(&run, &q, &wf, &def, &eff_image);
+                if let Some(ref d) = digest {
+                    let _ = store.set_job_input_digest(q.id, d);
+                    if memoize_enabled
+                        && let Ok(Some((rec, from_job))) = store.find_memoized_provenance(&run.repo, d)
+                        && crate::provenance::verify_provenance_record(&rec).is_ok()
+                    {
+                        let (_, log_path) = self.job_paths(q.run, &q.key);
+                        write_note_sync(&log_path, &format!("memoized from job #{from_job} (verified Ed25519 provenance {d})"));
+                        let _ = store.mark_job_memoized(q.id, from_job);
+                        store.finish_job(q.id, RunState::Success, None)?;
+                        self.settled(q.run, &run.repo);
+                        continue;
+                    }
+                }
+                digest
+            } else {
+                None
+            };
             // A Nexus job runs on another machine: its resources are Nexus's to
             // place, so it neither needs nor takes this machine's CI budget.
             let (cpus, memory_mib) = if def.runs_on == Executor::Nexus { (0, 0) } else { (q.cpus, q.memory_mib) };
@@ -828,7 +916,7 @@ impl Daemon {
                 continue;
             }
             let est_dur_secs = store.avg_job_duration_secs(&run.repo, &run.workflow, &q.job_id).ok().flatten().unwrap_or(0);
-            candidates.push(Candidate { q, run, def, cx, cpus, memory_mib, est_dur_secs });
+            candidates.push(Candidate { q, run, def, cx, cpus, memory_mib, est_dur_secs, input_digest });
         }
 
         // Longest Processing Time (LPT) within each run so critical-path jobs launch first,
@@ -848,7 +936,12 @@ impl Daemon {
             }
             let (used_cpus, used_mem) = ci.used();
             let fits = used_cpus + reserved_cpus + c.cpus <= ci.options.cpus && used_mem + reserved_mem + c.memory_mib <= ci.options.memory_mib;
-            if !fits {
+            let remote_lease = if !fits && c.def.runs_on == Executor::Graviton && c.def.services.is_empty() {
+                ci.pool.as_ref().and_then(|p| p.try_acquire_overflow())
+            } else {
+                None
+            };
+            if !fits && remote_lease.is_none() {
                 let mut blocked = ci.first_blocked_since.lock().unwrap();
                 let since = *blocked.entry(c.q.id).or_insert(now_inst);
                 if now_inst.saturating_duration_since(since) >= BACKFILL_STARVE_TIMEOUT {
@@ -865,20 +958,22 @@ impl Daemon {
             let name = format!("{}{}-{}-{}", runner::CONTAINER_PREFIX, c.q.run, c.q.id, c.q.attempt);
             store.start_job(c.q.id, &name)?;
             let (cancel, cancelled) = watch::channel(false);
+            let (slot_cpus, slot_mem) = if remote_lease.is_some() { (0, 0) } else { (c.cpus, c.memory_mib) };
             ci.active
                 .lock()
                 .unwrap()
-                .insert(c.q.id, Active { cpus: c.cpus, memory_mib: c.memory_mib, cancel, container: None, services: Vec::new() });
+                .insert(c.q.id, Active { cpus: slot_cpus, memory_mib: slot_mem, cancel, container: None, services: Vec::new() });
             self.runs_changed(&c.run.repo);
             let this = Arc::clone(self);
             let q = c.q;
             let run = c.run;
             let def = c.def;
             let cx = c.cx;
+            let input_digest = c.input_digest;
             tokio::spawn(async move {
                 let repo = run.repo.clone();
                 let job = q.id;
-                if let Err(e) = this.execute(run, q, def, cx, name, cancelled).await {
+                if let Err(e) = this.execute(run, q, def, cx, name, input_digest, remote_lease, cancelled).await {
                     eprintln!("CI job {job}: {e:#}");
                     if let Ok(store) = this.store() {
                         let _ = store.finish_job(job, RunState::Failure, Some(&format!("{e:#}")));
@@ -915,6 +1010,7 @@ impl Daemon {
         self.runs_changed(repo);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self: &Arc<Self>,
         run: Run,
@@ -922,6 +1018,8 @@ impl Daemon {
         def: neutrino_ci::Job,
         mut cx: expr::Context,
         name: String,
+        input_digest: Option<String>,
+        remote_lease: Option<pool::RemoteLease>,
         mut cancelled: watch::Receiver<bool>,
     ) -> Result<()> {
         let store = self.store()?;
@@ -929,9 +1027,13 @@ impl Daemon {
         if def.runs_on == Executor::Nexus {
             return self.execute_nexus(run, q, def, cx, cancelled).await;
         }
-        let runner = match def.runs_on {
-            Executor::Host => Runner::Local(ci.options.host.clone().expect("checked when scheduled")),
-            _ => ci.options.runner.clone(),
+        let runner = if let Some(ref lease) = remote_lease {
+            Runner::Remote(Arc::clone(&lease.worker))
+        } else {
+            match def.runs_on {
+                Executor::Host => Runner::Local(ci.options.host.clone().expect("checked when scheduled")),
+                _ => ci.options.runner.clone(),
+            }
         };
         let (workspace, log_path) = self.job_paths(run.id, &q.key);
         let scratch = workspace.parent().map(Path::to_path_buf).unwrap_or_else(|| workspace.clone());
@@ -1097,12 +1199,12 @@ impl Daemon {
         }
 
         let image = def.image.clone().map(|i| expr::interpolate(&i, &base_cx).unwrap_or(i)).unwrap_or_default();
-        let warm_key = if def.runs_on == Executor::Graviton {
+        let warm_key = if def.runs_on == Executor::Graviton && remote_lease.is_none() {
             def.warm_cache.as_ref().map(|wc| compute_warm_key(&image, &def.services, &wc.paths, &def.setup, &workspace))
         } else {
             None
         };
-        let overlap_container_and_cache = def.runs_on == Executor::Graviton && {
+        let overlap_container_and_cache = def.runs_on == Executor::Graviton && remote_lease.is_none() && {
             let warm_paths = def.warm_cache.as_ref().map(|w| w.paths.as_slice()).unwrap_or(&[]);
             !warm_paths.iter().any(|wp| seen_cache_roots.iter().any(|cp| cp == wp || cp.starts_with(&format!("{wp}/")) || wp.starts_with(&format!("{cp}/"))))
         };
@@ -1111,7 +1213,7 @@ impl Daemon {
         } else {
             log.note(&format!("starting {image} with {} CPUs and {} MiB on {}", def.cpus, def.memory_mib, runner.name())).await?;
         }
-        let cache_disk_cfg = if def.runs_on == Executor::Graviton && def.cache_disk != CacheDisk::Disabled {
+        let cache_disk_cfg = if def.runs_on == Executor::Graviton && def.cache_disk != CacheDisk::Disabled && remote_lease.is_none() {
             Some(cache_disk_paths(&self.state_dir, &run.repo, &q.job_id, run.pull))
         } else {
             None
@@ -1170,6 +1272,7 @@ impl Daemon {
             Ok::<_, anyhow::Error>(results)
         };
 
+        let mut start_cancelled = cancelled.clone();
         let start_container_fut = async {
             let mut hit = false;
             let res = if let Some(ref wkey) = warm_key {
@@ -1180,19 +1283,33 @@ impl Daemon {
                     }
                     Err(_) => tokio::select! {
                         started = runner.start(&spec) => started,
-                        _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
+                        _ = start_cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
                     },
                 }
             } else {
                 tokio::select! {
                     started = runner.start(&spec) => started,
-                    _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
+                    _ = start_cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
                 }
             };
             (hit, res)
         };
 
-        let (cache_restore_res, (warm_hit, container)) = if overlap_container_and_cache {
+        let remote_ws_name = format!("ntr-r{}-j{}-a{}", run.id, q.id, q.attempt);
+        let (cache_restore_res, (warm_hit, container)) = if let Some(ref lease) = remote_lease {
+            let r = restore_all_caches().await;
+            let c = match lease.worker.upload_workspace(&remote_ws_name, &workspace).await {
+                Ok(remote_path) => {
+                    let remote_spec = runner::JobBox { workspace: PathBuf::from(remote_path), ..spec.clone() };
+                    tokio::select! {
+                        started = runner.start(&remote_spec) => started,
+                        _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            (r, (false, c))
+        } else if overlap_container_and_cache {
             tokio::join!(restore_all_caches(), start_container_fut)
         } else {
             let r = restore_all_caches().await;
@@ -1226,12 +1343,22 @@ impl Daemon {
                 let mut stop_ids = vec![name.clone()];
                 stop_ids.extend(services);
                 stop_services(stop_ids).await;
+                if let Some(ref lease) = remote_lease {
+                    let _ = lease.worker.remove_workspace(&remote_ws_name).await;
+                }
                 rm_scratch(scratch).await;
                 return Ok(());
             }
         };
+        let active_container_id = if let Some(ref lease) = remote_lease {
+            let qid = pool::format_remote_container_id(lease.worker.name(), &container);
+            let _ = store.set_container(q.id, &qid);
+            qid
+        } else {
+            container.clone()
+        };
         if let Some(a) = ci.active.lock().unwrap().get_mut(&q.id) {
-            a.container = Some(container.clone());
+            a.container = Some(active_container_id.clone());
         }
         let exec_session = runner.open_exec_session();
 
@@ -1255,10 +1382,12 @@ impl Daemon {
         env.extend(service_env.iter().cloned());
         let build_cache_addr = self.build_cache.ensure_started().await.ok();
         let build_cache_token = build_cache_addr.map(|_| self.build_cache.mint_token(&run.repo, run.pull.is_none()));
-        let build_cache_host = if matches!(runner, Runner::Graviton(_)) {
-            build_cache::GRAVITON_HOST_GATEWAY
+        let build_cache_host = if let Some(ref lease) = remote_lease {
+            lease.worker.coordinator_ip_for().unwrap_or_else(|| "127.0.0.1".into())
+        } else if matches!(runner, Runner::Graviton(_)) {
+            build_cache::GRAVITON_HOST_GATEWAY.to_string()
         } else {
-            "127.0.0.1"
+            "127.0.0.1".to_string()
         };
         let mut env_cx = Map::new();
         for (k, v) in cx.values.get("env").and_then(|v| v.as_object()).cloned().unwrap_or_default() {
@@ -1272,7 +1401,7 @@ impl Daemon {
             inject_default_cache_env(&mut env_cx);
         }
         if let (Some(addr), Some(tok)) = (build_cache_addr, build_cache_token.as_deref()) {
-            build_cache::inject_build_cache_env(&mut env_cx, build_cache_host, addr.port(), &run.repo, tok);
+            build_cache::inject_build_cache_env(&mut env_cx, &build_cache_host, addr.port(), &run.repo, tok);
         }
         for (k, v) in &env_cx {
             env.push((k.clone(), expr::to_text(v)));
@@ -1550,8 +1679,12 @@ impl Daemon {
         let mut artifact_digests: Vec<Value> = Vec::new();
         if !def.artifacts.is_empty() && !was_cancelled {
             let dest = self.state_dir.join("artifacts").join(run.id.to_string()).join(&q.key);
-            let (ws, patterns) = (workspace.clone(), def.artifacts.clone());
-            let collected = tokio::task::spawn_blocking(move || workspace::collect_with_digests(&ws, &patterns, &dest)).await?;
+            let collected = if let Some(ref lease) = remote_lease {
+                collect_remote_artifacts(&exec_session, &container, &lease.worker, &remote_ws_name, &def.artifacts, &dest).await
+            } else {
+                let (ws, patterns, d) = (workspace.clone(), def.artifacts.clone(), dest.clone());
+                tokio::task::spawn_blocking(move || workspace::collect_with_digests(&ws, &patterns, &d)).await?
+            };
             match collected {
                 Ok(kept) if kept.is_empty() => log.note("no files matched the artifacts").await?,
                 Ok(kept) => {
@@ -1600,16 +1733,18 @@ impl Daemon {
             wf_hash.update(run.workflow.as_bytes());
             wf_hash.update(image.as_bytes());
             let wf_digest: String = wf_hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if let Err(e) = self.record_provenance(
+            match self.record_provenance(
                 &run.repo,
                 &run.sha,
                 ProvenanceKind::Ci,
                 json!({
                     "run_id": run.id,
                     "run_number": run.number,
+                    "job_id": q.id,
                     "job_key": q.key,
                     "workflow": run.workflow,
                     "workflow_digest": wf_digest,
+                    "input_digest": input_digest,
                     "image": image,
                     "executor": def.runs_on.name(),
                     "state": state.name(),
@@ -1617,7 +1752,16 @@ impl Daemon {
                 }),
                 None,
             ) {
-                let _ = log.note(&format!("couldn't record CI provenance: {e:#}")).await;
+                Ok(rec) => {
+                    if state == RunState::Success
+                        && let Some(ref d) = input_digest
+                    {
+                        let _ = store.set_provenance_input_digest(rec.id, d);
+                    }
+                }
+                Err(e) => {
+                    let _ = log.note(&format!("couldn't record CI provenance: {e:#}")).await;
+                }
             }
         }
         if let Some(ref env_name) = q.environment {
@@ -1636,7 +1780,8 @@ impl Daemon {
 
         {
             let mut reaping = ci.reaping_containers.lock().unwrap();
-            for id in &all_containers {
+            reaping.insert(active_container_id.clone());
+            for id in &services {
                 reaping.insert(id.clone());
             }
         }
@@ -1665,10 +1810,15 @@ impl Daemon {
         let bg_runner = runner.clone();
         tokio::spawn(async move {
             let _permit = teardown_sem.acquire_owned().await;
+            let _lease = remote_lease;
             join_all(all_containers.iter().map(|id| bg_runner.remove(id))).await;
+            if let Some(ref lease) = _lease {
+                let _ = lease.worker.remove_workspace(&remote_ws_name).await;
+            }
             {
                 let mut reaping = reaping_set.lock().unwrap();
-                for id in &all_containers {
+                reaping.remove(&active_container_id);
+                for id in &services {
                     reaping.remove(id);
                 }
             }
@@ -1918,6 +2068,132 @@ pub(crate) fn inject_default_cache_env(env_cx: &mut Map<String, Value>) {
     ] {
         env_cx.entry(k).or_insert_with(|| json!(v));
     }
+}
+
+fn write_note_sync(path: &Path, text: &str) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "\u{25b8} {text}");
+    }
+}
+
+fn job_has_secrets(def: &neutrino_ci::Job, wf: &Workflow) -> bool {
+    let any_str = |s: &str| s.contains("secrets.");
+    wf.env.values().any(|v| any_str(v))
+        || def.env.values().any(|v| any_str(v))
+        || def.steps.iter().any(|s| any_str(&s.run) || s.env.values().any(|v| any_str(v)))
+        || def.setup.iter().any(|s| any_str(&s.run) || s.env.values().any(|v| any_str(v)))
+        || def.services.iter().any(|svc| svc.env.values().any(|v| any_str(v)))
+}
+
+fn job_is_memoizable(def: &neutrino_ci::Job, wf: &Workflow, repo_memoize: bool) -> bool {
+    let enabled = def.memoize.or(wf.memoize).unwrap_or(repo_memoize);
+    enabled
+        && def.environment.is_none()
+        && def.artifacts.is_empty()
+        && !def.continue_on_error
+        && !job_has_secrets(def, wf)
+}
+
+impl Daemon {
+    fn compute_job_input_digest(
+        &self,
+        run: &Run,
+        q: &neutrino_store::QueuedJob,
+        wf: &Workflow,
+        def: &neutrino_ci::Job,
+        image: &str,
+    ) -> Option<String> {
+        let entry = self.registry.get(&run.repo).ok()?;
+        let gix_repo = neutrino_git::local(&entry);
+        let oid = gix::ObjectId::from_hex(run.sha.as_bytes()).ok()?;
+        let commit = gix_repo.find_commit(oid).ok()?;
+        let tree_id = commit.tree_id().ok()?.to_string();
+
+        let mut h = Sha256::new();
+        h.update(b"neutrino-job-memo-v1\0");
+        h.update(run.repo.as_bytes());
+        h.update(b"\0");
+        h.update(q.key.as_bytes());
+        h.update(b"\0");
+        h.update(def.runs_on.name().as_bytes());
+        h.update(b"\0");
+        h.update(image.as_bytes());
+        h.update(b"\0");
+        h.update(tree_id.as_bytes());
+        h.update(b"\0");
+        h.update(q.matrix.as_bytes());
+        for (k, v) in &wf.env {
+            h.update(b"\0we:");
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+        }
+        for (k, v) in &def.env {
+            h.update(b"\0je:");
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+        }
+        for s in def.setup.iter().chain(def.steps.iter()) {
+            h.update(b"\0st:");
+            h.update(s.run.as_bytes());
+            h.update(b"\0");
+            h.update(s.shell.as_deref().unwrap_or("").as_bytes());
+            h.update(b"\0");
+            h.update(s.working_directory.as_deref().unwrap_or("").as_bytes());
+            for (k, v) in &s.env {
+                h.update(b"\0se:");
+                h.update(k.as_bytes());
+                h.update(b"=");
+                h.update(v.as_bytes());
+            }
+        }
+        Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+async fn collect_remote_artifacts(
+    exec_session: &runner::ExecSession,
+    container: &str,
+    worker: &pool::RemoteWorker,
+    remote_ws_name: &str,
+    patterns: &[String],
+    dest: &Path,
+) -> Result<Vec<(String, u64, String)>> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let code = exec_session.exec(container, "", "find . -maxdepth 8 -type f", &[], tx).await?;
+    let mut listing = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        listing.extend_from_slice(&chunk);
+    }
+    if code != 0 {
+        bail!("listing remote artifacts exited with {code}");
+    }
+    let rels: Vec<String> = String::from_utf8_lossy(&listing)
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("./").or(Some(l)))
+        .filter(|rel| !rel.is_empty() && patterns.iter().any(|p| neutrino_ci::glob(p, rel)))
+        .map(String::from)
+        .collect();
+    let mut kept = Vec::new();
+    for rel in rels {
+        workspace::validate_rel_path(&rel)?;
+        let bytes = worker.download_artifact(remote_ws_name, &rel).await?;
+        let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let len = bytes.len() as u64;
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&out_path, &bytes).await?;
+        kept.push((rel, len, digest));
+    }
+    Ok(kept)
 }
 
 async fn append_note(path: &Path, text: &str) {

@@ -2453,6 +2453,7 @@ dependencies = [
  "neutrino-store",
  "neutrino-vault",
  "notify",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls",

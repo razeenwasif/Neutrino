@@ -124,10 +124,11 @@ fn job_row(db: &Connection, r: &Row<'_>) -> Result<RunJob> {
         frozen_size_bytes: r.get::<_, Option<i64>>(15)?.map(|n| n.max(0) as u64),
         frozen_failed_step: r.get(16)?,
         frozen_exit_code: r.get(17)?,
+        memoized_from_job: r.get(18)?,
     })
 }
 
-const JOB_COLUMNS: &str = "id, run, key, name, executor, image, state, error, needs, attempt, started_at, finished_at, environment, approved_by, frozen_snapshot_path, frozen_size_bytes, frozen_failed_step, frozen_exit_code";
+const JOB_COLUMNS: &str = "id, run, key, name, executor, image, state, error, needs, attempt, started_at, finished_at, environment, approved_by, frozen_snapshot_path, frozen_size_bytes, frozen_failed_step, frozen_exit_code, memoized_from_job";
 
 impl Store {
     /// A run with its jobs, all queued; or, with `error`, a run that failed before starting.
@@ -513,6 +514,41 @@ impl Store {
     pub fn drop_cache(&self, repo: &str, key: &str) -> Result<()> {
         let db = self.db.lock().unwrap();
         db.execute("DELETE FROM caches WHERE repo = ?1 AND key = ?2", params![repo, key])?;
+        Ok(())
+    }
+
+    pub fn set_job_input_digest(&self, job: i64, digest: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE jobs SET input_digest = ?2 WHERE id = ?1", params![job, digest])?;
+        Ok(())
+    }
+
+    pub fn mark_job_memoized(&self, job: i64, from_job: i64) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE jobs SET memoized_from_job = ?2 WHERE id = ?1", params![job, from_job])?;
+        Ok(())
+    }
+
+    pub fn job_memoized_from(&self, job: i64) -> Result<Option<i64>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT memoized_from_job FROM jobs WHERE id = ?1", params![job], |r| r.get(0)).optional()?.flatten())
+    }
+
+    pub fn get_repo_ci_memoize(&self, repo: &str) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row("SELECT memoize FROM repo_ci_settings WHERE repo = ?1", params![repo], |r| Ok(r.get::<_, i64>(0)? != 0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_repo_ci_memoize(&self, repo: &str, enabled: bool) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO repo_ci_settings (repo, memoize, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (repo) DO UPDATE SET memoize = excluded.memoize, updated_at = excluded.updated_at",
+            params![repo, i64::from(enabled), now()],
+        )?;
         Ok(())
     }
 

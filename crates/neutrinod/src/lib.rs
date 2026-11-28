@@ -168,6 +168,8 @@ fn allowed_remotely(r: &Request) -> bool {
             | Request::DispatchRun { .. }
             | Request::Workflows { .. }
             | Request::CiInfo
+            | Request::GetCiSettings { .. }
+            | Request::SetCiSettings { .. }
             | Request::VaultInfo
             | Request::ListSecrets { .. }
             | Request::SetSecret { .. }
@@ -746,6 +748,17 @@ impl Daemon {
             }
             Request::Workflows { repo: id, branch } => Response::Workflows(self.workflow_files(&id, &branch)?),
             Request::CiInfo => bail!("CI info is answered before this"),
+            Request::GetCiSettings { repo } => {
+                self.registry.get(&repo)?;
+                let memoize = self.store()?.get_repo_ci_memoize(&repo)?;
+                Response::CiSettings(neutrino_proto::CiSettings { repo, memoize })
+            }
+            Request::SetCiSettings { repo, memoize } => {
+                self.registry.get(&repo)?;
+                let store = self.store()?;
+                store.set_repo_ci_memoize(&repo, memoize)?;
+                Response::CiSettings(neutrino_proto::CiSettings { repo, memoize })
+            }
 
             // Vault, environments, approvals, artifacts
             Request::VaultInfo => Response::Vault(self.vault_info()?),

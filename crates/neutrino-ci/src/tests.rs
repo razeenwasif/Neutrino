@@ -398,3 +398,38 @@ jobs:
 
     assert!(Workflow::parse("bad.yml", "on: push\nsnapshot-retention-days: 120\njobs:\n  a:\n    image: alpine\n    steps:\n      - run: echo ok\n").is_err());
 }
+
+#[test]
+fn parses_job_paths_and_memoize_flags() {
+    let yaml = r#"
+on: push
+memoize: false
+jobs:
+  rust:
+    image: rust:1.85
+    memoize: true
+    paths:
+      - crates/**
+      - Cargo.*
+    steps:
+      - run: cargo test
+  docs:
+    image: alpine:3.20
+    paths-ignore:
+      - docs/**
+    steps:
+      - run: echo lint
+"#;
+    let wf = Workflow::parse("ci.yml", yaml).unwrap();
+    assert_eq!(wf.memoize, Some(false));
+    assert_eq!(wf.jobs[0].memoize, Some(true));
+    assert_eq!(wf.jobs[0].paths, vec!["crates/**", "Cargo.*"]);
+    assert!(crate::paths_match(&["crates/foo/src/lib.rs".into()], &wf.jobs[0].paths, &wf.jobs[0].paths_ignore));
+    assert!(!crate::paths_match(&["README.md".into()], &wf.jobs[0].paths, &wf.jobs[0].paths_ignore));
+    assert_eq!(wf.jobs[1].memoize, None);
+    assert!(!crate::paths_match(&["docs/guide.md".into()], &wf.jobs[1].paths, &wf.jobs[1].paths_ignore));
+    assert!(crate::paths_match(&["src/main.rs".into()], &wf.jobs[1].paths, &wf.jobs[1].paths_ignore));
+
+    let conflict = "on: push\njobs:\n  a:\n    image: alpine\n    paths: [src/**]\n    paths-ignore: [docs/**]\n    steps:\n      - run: echo ok\n";
+    assert!(Workflow::parse("bad.yml", conflict).unwrap_err().0.contains("paths or paths-ignore"));
+}

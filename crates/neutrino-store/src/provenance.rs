@@ -58,6 +58,72 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_provenance_input_digest(&self, id: i64, input_digest: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE provenance SET input_digest = ?1 WHERE id = ?2", params![input_digest, id])?;
+        Ok(())
+    }
+
+    pub fn find_memoized_provenance(&self, repo: &str, input_digest: &str) -> Result<Option<(ProvenanceRecord, i64)>> {
+        let db = self.db.lock().unwrap();
+        let row = db
+            .prepare(
+                "SELECT id, repo, sha, kind, statement_json, server_key_id, server_public_key, server_signature,
+                        device_id, device_public_key, device_signature, device_signed_at, device_nonce,
+                        device_payload, git_ref, created_at
+                 FROM provenance
+                 WHERE repo = ?1 AND input_digest = ?2 AND kind = 'ci'
+                 ORDER BY id DESC
+                 LIMIT 1",
+            )?
+            .query_map(params![repo, input_digest], |r| {
+                Ok(ProvenanceRecord {
+                    id: r.get(0)?,
+                    repo: r.get(1)?,
+                    sha: r.get(2)?,
+                    kind: parse_kind(&r.get::<_, String>(3)?),
+                    statement_json: r.get(4)?,
+                    server_key_id: r.get(5)?,
+                    server_public_key: r.get(6)?,
+                    server_signature: r.get(7)?,
+                    device_id: r.get(8)?,
+                    device_public_key: r.get(9)?,
+                    device_signature: r.get(10)?,
+                    device_signed_at: r.get(11)?,
+                    device_nonce: r.get(12)?,
+                    device_payload: r.get(13)?,
+                    git_ref: r.get(14)?,
+                    created_at: r.get(15)?,
+                })
+            })?
+            .next()
+            .transpose()?;
+        let Some(rec) = row else {
+            return Ok(None);
+        };
+        let stmt_job = serde_json::from_str::<serde_json::Value>(&rec.statement_json)
+            .ok()
+            .and_then(|v| v.get("job_id").and_then(|j| j.as_i64()));
+        let from_job = match stmt_job {
+            Some(j) => j,
+            None => db
+                .query_row(
+                    "SELECT id FROM jobs WHERE input_digest = ?1 AND state = 'success' ORDER BY id DESC LIMIT 1",
+                    params![input_digest],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0),
+        };
+        Ok(Some((rec, from_job)))
+    }
+
+    #[doc(hidden)]
+    pub fn tamper_provenance_signature(&self, repo: &str, sha: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("UPDATE provenance SET server_signature = 'tampered' WHERE repo = ?1 AND sha = ?2", params![repo, sha])?;
+        Ok(())
+    }
+
     pub fn provenance_for_sha(&self, repo: &str, sha: &str) -> Result<Vec<ProvenanceRecord>> {
         let db = self.db.lock().unwrap();
         let rows = db

@@ -128,17 +128,22 @@ fn passes(patterns: &[String], name: &str) -> bool {
     ok
 }
 
+/// Whether changed files match optional `paths` / `paths-ignore` filters.
+pub fn paths_match(changed: &[String], paths: &[String], paths_ignore: &[String]) -> bool {
+    if !paths.is_empty() {
+        return changed.iter().any(|f| passes(paths, f));
+    }
+    if !paths_ignore.is_empty() {
+        return !changed.iter().all(|f| paths_ignore.iter().any(|p| glob(p, f)));
+    }
+    true
+}
+
 impl workflow::RefFilter {
     /// Whether the changed files let it run. Unknown changes (`None`) always do.
     fn files(&self, changed: Option<&[String]>) -> bool {
         let Some(changed) = changed else { return true };
-        if !self.paths.is_empty() {
-            return changed.iter().any(|f| passes(&self.paths, f));
-        }
-        if !self.paths_ignore.is_empty() {
-            return !changed.iter().all(|f| self.paths_ignore.iter().any(|p| glob(p, f)));
-        }
-        true
+        paths_match(changed, &self.paths, &self.paths_ignore)
     }
 
     fn branch(&self, branch: &str) -> bool {

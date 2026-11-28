@@ -1119,6 +1119,8 @@ pub struct RunJob {
     pub frozen_failed_step: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memoized_from_job: Option<i64>,
 }
 
 /// Metadata returned when attaching a developer shell to a frozen CI failure VM.
@@ -1243,6 +1245,13 @@ pub struct CiInfo {
     /// The Nexus coordinator `runs-on: nexus` jobs go to, if any.
     #[serde(default)]
     pub nexus: Option<String>,
+}
+
+/// Repository-level CI configuration stored on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSettings {
+    pub repo: String,
+    pub memoize: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1557,6 +1566,8 @@ pub enum Request {
     /// Check the workflow files on a branch without running them.
     Workflows { repo: String, branch: String },
     CiInfo,
+    GetCiSettings { repo: String },
+    SetCiSettings { repo: String, memoize: bool },
 
     // --- Vault and the rest of CI (server) ---
     VaultInfo,
@@ -1715,6 +1726,7 @@ pub enum Response {
         expires_at: Option<i64>,
     },
     Ci(CiInfo),
+    CiSettings(CiSettings),
     /// Each workflow file on a branch: its name and either its triggers or what's wrong with it.
     Workflows(Vec<WorkflowFile>),
     Vault(VaultInfo),
@@ -2161,5 +2173,12 @@ mod tests {
             log_tail: "Finished dev".into(),
         });
         assert_eq!(decode_response(&encode_response(19, &shadow)).unwrap(), (19, shadow));
+
+        let get_ci = Request::GetCiSettings { repo: "app".into() };
+        assert_eq!(decode_request(&encode_request(20, &get_ci)).1.unwrap(), get_ci);
+        let set_ci = Request::SetCiSettings { repo: "app".into(), memoize: true };
+        assert_eq!(decode_request(&encode_request(21, &set_ci)).1.unwrap(), set_ci);
+        let ci_resp = Response::CiSettings(CiSettings { repo: "app".into(), memoize: true });
+        assert_eq!(decode_response(&encode_response(21, &ci_resp)).unwrap(), (21, ci_resp));
     }
 }

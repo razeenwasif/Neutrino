@@ -221,6 +221,15 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE INDEX provenance_by_sha ON provenance (repo, sha);",
+    "ALTER TABLE jobs ADD COLUMN input_digest TEXT;
+    ALTER TABLE jobs ADD COLUMN memoized_from_job INTEGER;
+    ALTER TABLE provenance ADD COLUMN input_digest TEXT;
+    CREATE INDEX provenance_by_input_digest ON provenance (repo, input_digest);
+    CREATE TABLE repo_ci_settings (
+        repo TEXT PRIMARY KEY,
+        memoize INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+    );",
 ];
 
 pub struct Store {

@@ -11,17 +11,18 @@
 //! secrets are sent; with the request-only token every job is a ticket that
 //! waits for an Accept in Nexus, and can't be stopped from here.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use neutrino_ci::expr::{self, Status};
 use neutrino_proto::{Run, RunState};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use super::Log;
 use crate::Daemon;
@@ -80,6 +81,180 @@ impl Nexus {
     async fn stop(&self, id: &str) -> Result<()> {
         self.json(self.req(reqwest::Method::POST, &format!("/v1/jobs/{id}/stop")).timeout(Duration::from_secs(30))).await.map(|_| ())
     }
+}
+
+/// Singleflight on-disk cache of deterministic base repo `.tar` archives for Nexus
+/// jobs so multiple Nexus jobs on the same `(repo, sha)` share tree walking & packing.
+pub(crate) struct NexusSnapshotCache {
+    root: PathBuf,
+    in_flight: Mutex<HashMap<(String, String), Arc<Notify>>>,
+}
+
+impl NexusSnapshotCache {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, in_flight: Mutex::new(HashMap::new()) }
+    }
+
+    fn entry_path(&self, repo: &str, sha: &str) -> PathBuf {
+        let slug: String = repo
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+            .collect();
+        self.root.join(format!("{slug}-{sha}.tar"))
+    }
+
+    pub async fn snapshot_for_job(&self, repo: &str, sha: &str, dir: &Path) -> Result<(Vec<u8>, String, usize)> {
+        let key = (repo.to_string(), sha.to_string());
+        let target = self.entry_path(repo, sha);
+        loop {
+            if target.is_file() {
+                let _ = std::fs::File::open(&target).and_then(|f| f.set_modified(SystemTime::now()));
+                let t = target.clone();
+                let d = dir.to_path_buf();
+                return tokio::task::spawn_blocking(move || combine_cached_base_and_run_dir(&t, &d)).await?;
+            }
+            enum Role {
+                Leader(Arc<Notify>),
+                Follower(Arc<Notify>),
+            }
+            let role = {
+                let mut map = self.in_flight.lock().unwrap();
+                if let Some(n) = map.get(&key) {
+                    Role::Follower(Arc::clone(n))
+                } else {
+                    let n = Arc::new(Notify::new());
+                    map.insert(key.clone(), Arc::clone(&n));
+                    Role::Leader(n)
+                }
+            };
+            match role {
+                Role::Follower(notify) => notify.notified().await,
+                Role::Leader(notify) => {
+                    let t = target.clone();
+                    let d = dir.to_path_buf();
+                    let build_res = tokio::task::spawn_blocking(move || build_base_tar(&d, &t)).await;
+                    self.in_flight.lock().unwrap().remove(&key);
+                    notify.notify_waiters();
+                    build_res??;
+                    let t2 = target.clone();
+                    let d2 = dir.to_path_buf();
+                    return tokio::task::spawn_blocking(move || combine_cached_base_and_run_dir(&t2, &d2)).await?;
+                }
+            }
+        }
+    }
+
+    pub fn prune(&self, max_bytes: u64, max_entries: usize) -> Result<()> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+        for e in std::fs::read_dir(&self.root)? {
+            let e = e?;
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "tar")
+                && let Ok(m) = e.metadata()
+            {
+                entries.push((p, m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+            }
+        }
+        entries.sort_by_key(|x| x.1);
+        let mut total: u64 = entries.iter().map(|x| x.2).sum();
+        let mut count = entries.len();
+        for (p, _, sz) in entries {
+            if count <= max_entries && total <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(sz);
+                count = count.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_base_tar(dir: &Path, dest: &Path) -> Result<()> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let path = e.path();
+            let rel = path.strip_prefix(base).ok();
+            if rel == Some(Path::new(".git")) || rel == Some(Path::new(RUN_DIR)) {
+                continue;
+            }
+            let t = e.file_type()?;
+            if t.is_dir() {
+                walk(base, &path, out)?;
+            } else if t.is_file() || t.is_symlink() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!("tar.tmp-{}", std::process::id()));
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files)?;
+    files.sort();
+    {
+        let f = std::fs::File::create(&tmp)?;
+        let mut tar = tar::Builder::new(f);
+        tar.mode(tar::HeaderMode::Deterministic);
+        tar.follow_symlinks(false);
+        for f in &files {
+            let rel = f.strip_prefix(dir).expect("inside");
+            tar.append_path_with_name(f, rel).with_context(|| format!("packing {}", rel.display()))?;
+        }
+        tar.finish()?;
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn combine_cached_base_and_run_dir(base_tar_path: &Path, workspace: &Path) -> Result<(Vec<u8>, String, usize)> {
+    use sha2::{Digest, Sha256};
+
+    let base_bytes = std::fs::read(base_tar_path)?;
+    let gz = flate2::GzBuilder::new().mtime(0).write(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
+
+    let mut count = 0usize;
+    let mut base_archive = tar::Archive::new(&base_bytes[..]);
+    for entry in base_archive.entries()? {
+        let mut entry = entry?;
+        let mut header = entry.header().clone();
+        let path = entry.path()?.into_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        tar.append_data(&mut header, &path, &data[..])?;
+        count += 1;
+    }
+
+    let run_dir = workspace.join(RUN_DIR);
+    if run_dir.is_dir() {
+        let mut run_files = Vec::new();
+        for e in std::fs::read_dir(&run_dir)? {
+            let e = e?;
+            if e.file_type()?.is_file() {
+                run_files.push(e.path());
+            }
+        }
+        run_files.sort();
+        for f in run_files {
+            let rel = f.strip_prefix(workspace).expect("inside");
+            tar.append_path_with_name(&f, rel)?;
+            count += 1;
+        }
+    }
+
+    let body = tar.into_inner()?.finish()?;
+    let digest: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
+    Ok((body, digest, count))
 }
 
 /// A deterministic .tar.gz of `dir` without `.git` (sorted, times zeroed), so
@@ -240,7 +415,11 @@ impl Daemon {
 
         // Pack, upload, submit.
         let ws = workspace.clone();
-        let (body, digest, files) = tokio::task::spawn_blocking(move || snapshot(&ws)).await??;
+        let (body, digest, files) = if let Some(cache) = &ci.nexus_cache {
+            cache.snapshot_for_job(&run.repo, &run.sha, &ws).await?
+        } else {
+            tokio::task::spawn_blocking(move || snapshot(&ws)).await??
+        };
         log.note(&format!("sending {files} files ({} KB) to Nexus at {}", body.len().div_ceil(1024), nexus.url)).await?;
         if let Err(e) = nexus.upload(&digest, body).await {
             log.note(&format!("couldn't upload the snapshot: {e:#}")).await?;
@@ -486,5 +665,30 @@ mod tests {
         std::fs::write(dir.path().join("b.txt"), "b").unwrap();
         let (two, d2, _) = snapshot(dir.path()).unwrap();
         assert_eq!((d1, one.len()), (d2, two.len()), "the same files make the same snapshot, whatever their times");
+    }
+
+    #[tokio::test]
+    async fn nexus_snapshot_cache_reuses_base_tar_and_isolates_run_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("nexus-cache");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(RUN_DIR)).unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join(RUN_DIR).join("job.json"), r#"{"job":1}"#).unwrap();
+
+        let cache = Arc::new(NexusSnapshotCache::new(cache_dir.clone()));
+        let (b1, d1, n1) = cache.snapshot_for_job("app", "sha1", &ws).await.unwrap();
+        assert_eq!(n1, 2);
+        assert!(cache_dir.join("app-sha1.tar").is_file());
+
+        // Second call hits cached base tar even if source file changes on disk under same key,
+        // while picking up updated `.neutrino-run/job.json`.
+        std::fs::write(ws.join("src/main.rs"), "modified\n").unwrap();
+        std::fs::write(ws.join(RUN_DIR).join("job.json"), r#"{"job":2}"#).unwrap();
+        let (b2, d2, n2) = cache.snapshot_for_job("app", "sha1", &ws).await.unwrap();
+        assert_eq!(n2, 2);
+        assert_ne!(d1, d2);
+        assert_ne!(b1, b2);
     }
 }

@@ -43,6 +43,9 @@ struct Args {
     /// Server: gravitond's socket. Default `$GRAVITON_SOCKET`, else Graviton.app's.
     #[arg(long)]
     graviton_socket: Option<PathBuf>,
+    /// Server: multi-Mac Graviton CI workers (`none`, `auto`, or host1,host2).
+    #[arg(long, default_value = "none")]
+    graviton_workers: String,
     /// Server: caches kept at most (10G).
     #[arg(long, default_value = "10G")]
     ci_cache: String,
@@ -148,6 +151,7 @@ async fn run(args: Args, socket: PathBuf) -> Result<()> {
                 }
                 None => None,
             },
+            graviton_workers: args.graviton_workers.parse()?,
         },
         copy_backups_from: args.copy_backups_from.clone().filter(|_| !args.server),
         vault: match &args.vault_key_file {

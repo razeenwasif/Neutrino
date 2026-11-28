@@ -65,13 +65,15 @@ pub struct Owned {
 pub enum Runner {
     Graviton(Graviton),
     Local(Local),
+    Remote(Arc<super::pool::RemoteWorker>),
 }
 
 impl Runner {
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Runner::Graviton(_) => "graviton",
             Runner::Local(_) => "local",
+            Runner::Remote(w) => w.name(),
         }
     }
 
@@ -79,6 +81,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.ping().await,
             Runner::Local(_) => Ok(()),
+            Runner::Remote(w) => w.ping().await,
         }
     }
 
@@ -87,6 +90,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.start(b).await,
             Runner::Local(l) => Ok(l.start(b)),
+            Runner::Remote(w) => w.start_container(b, &b.workspace.display().to_string()).await,
         }
     }
 
@@ -95,7 +99,7 @@ impl Runner {
     pub async fn start_service(&self, b: &ServiceBox) -> Result<(String, String)> {
         match self {
             Runner::Graviton(g) => g.start_service(b).await,
-            Runner::Local(_) => bail!("service containers need Graviton; this server runs steps without containers"),
+            Runner::Local(_) | Runner::Remote(_) => bail!("service containers need Graviton; this server runs steps without containers"),
         }
     }
 
@@ -105,6 +109,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.exec(container, dir, script, env, out).await,
             Runner::Local(l) => l.exec(container, dir, script, env, out).await,
+            Runner::Remote(w) => w.exec(container, dir, script, env, out).await,
         }
     }
 
@@ -113,6 +118,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => ExecSession::Graviton(Arc::new(g.exec_session())),
             Runner::Local(l) => ExecSession::Local(l.clone()),
+            Runner::Remote(w) => ExecSession::Remote(Arc::clone(w)),
         }
     }
 
@@ -123,6 +129,7 @@ impl Runner {
                 let _ = g.call(json!({ "method": "stop", "params": { "id": container } })).await;
             }
             Runner::Local(l) => l.stop(container),
+            Runner::Remote(w) => w.stop(container).await,
         }
     }
 
@@ -132,6 +139,7 @@ impl Runner {
                 let _ = g.call(json!({ "method": "remove", "params": { "id": container } })).await;
             }
             Runner::Local(l) => l.remove(container),
+            Runner::Remote(w) => w.remove(container).await,
         }
     }
 
@@ -140,6 +148,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.owned().await,
             Runner::Local(l) => Ok(l.owned()),
+            Runner::Remote(w) => w.owned().await,
         }
     }
 
@@ -153,6 +162,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.freeze_and_export(container, dest_dir, exit_code, failed_step).await,
             Runner::Local(l) => l.freeze_and_export(container, dest_dir, exit_code, failed_step).await,
+            Runner::Remote(_) => bail!("freeze_and_export is only available for local containers"),
         }
     }
 
@@ -160,6 +170,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.restore_frozen(bundle_dir, name, ephemeral).await,
             Runner::Local(l) => l.restore_frozen(bundle_dir, name).await,
+            Runner::Remote(_) => bail!("restore_frozen is only available for local containers"),
         }
     }
 
@@ -167,6 +178,7 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.save_warm_template(key, container).await,
             Runner::Local(l) => l.save_warm_template(key, container),
+            Runner::Remote(_) => Ok(()),
         }
     }
 
@@ -174,13 +186,14 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.start_from_warm_template(key, b).await,
             Runner::Local(l) => l.start_from_warm_template(key, b),
+            Runner::Remote(w) => w.start_container(b, &b.workspace.display().to_string()).await,
         }
     }
 
     pub async fn save_cache_disk(&self, container: &str, dest: &Path) -> Result<u64> {
         match self {
             Runner::Graviton(g) => g.save_cache_disk(container, dest).await,
-            Runner::Local(_) => Ok(0),
+            Runner::Local(_) | Runner::Remote(_) => Ok(0),
         }
     }
 }
@@ -191,6 +204,7 @@ impl Runner {
 pub enum ExecSession {
     Graviton(Arc<GravitonExecSession>),
     Local(Local),
+    Remote(Arc<super::pool::RemoteWorker>),
 }
 
 impl ExecSession {
@@ -198,6 +212,7 @@ impl ExecSession {
         match self {
             ExecSession::Graviton(s) => s.exec(container, dir, script, env, out).await,
             ExecSession::Local(l) => l.exec(container, dir, script, env, out).await,
+            ExecSession::Remote(w) => w.exec(container, dir, script, env, out).await,
         }
     }
 
@@ -240,7 +255,7 @@ impl GravitonExecSession {
 }
 
 /// The step's command line: `cd` into the folder, then the script under `sh -e`.
-fn shell_script(root: &str, dir: &str, script: &str) -> Result<String> {
+pub(super) fn shell_script(root: &str, dir: &str, script: &str) -> Result<String> {
     if dir.contains('\0') {
         bail!("invalid working-directory");
     }
