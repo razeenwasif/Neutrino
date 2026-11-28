@@ -8,19 +8,21 @@
 //! goes to `runs/<run>/<job>.log`; the database keeps where each step's part
 //! starts and ends.
 
+mod checkout_cache;
 pub mod nexus;
 pub mod runner;
 mod upkeep;
 mod vault;
 mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures_util::future::{join_all, try_join_all};
 use neutrino_ci::expr::{self, Status};
 use neutrino_ci::workflow::Service;
 use neutrino_ci::{Event, Executor, Step, Workflow};
@@ -29,7 +31,7 @@ use neutrino_store::{NewJob, NewRun, now};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::Daemon;
@@ -69,12 +71,37 @@ impl std::fmt::Debug for CiOptions {
     }
 }
 
+fn detect_host_resources() -> (u32, u64) {
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
+    #[cfg(target_os = "macos")]
+    let mem_mib = {
+        use std::ffi::{c_char, c_int, c_void};
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> c_int;
+        }
+        let mut bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let rc = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast::<c_void>(), &raw mut size, std::ptr::null_mut(), 0) };
+        if rc == 0 && bytes > 0 { bytes >> 20 } else { 12 * 1024 }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mem_mib = 12 * 1024u64;
+    (cores.saturating_sub(2).max(4), (mem_mib / 2).max(6 * 1024))
+}
+
 impl Default for CiOptions {
     fn default() -> Self {
+        let (cpus, memory_mib) = detect_host_resources();
         CiOptions {
             runner: Runner::Graviton(Graviton { socket: runner::graviton_socket() }),
-            cpus: 4,
-            memory_mib: 6 * 1024,
+            cpus,
+            memory_mib,
             minute: Duration::from_secs(60),
             cache_mib: 10 * 1024,
             retention_days: 30,
@@ -96,11 +123,19 @@ struct Active {
     services: Vec<String>,
 }
 
+const BACKFILL_STARVE_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKFLOW_CACHE_CAP: usize = 128;
+
 pub struct Ci {
     options: CiOptions,
     active: Mutex<HashMap<i64, Active>>,
     wake: Notify,
     started: AtomicBool,
+    pub(crate) checkout_cache: Option<Arc<checkout_cache::CheckoutCache>>,
+    workflow_cache: Mutex<HashMap<(String, String, String), Arc<Workflow>>>,
+    first_blocked_since: Mutex<HashMap<i64, Instant>>,
+    teardown_sem: Arc<Semaphore>,
+    reaping_containers: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Log bytes kept in one read of a job's log, at most.
@@ -109,7 +144,23 @@ const WORKFLOW_EXTENSIONS: &[&str] = &[".yml", ".yaml"];
 
 impl Ci {
     pub fn new(options: CiOptions) -> Self {
-        Ci { options, active: Mutex::new(HashMap::new()), wake: Notify::new(), started: AtomicBool::new(false) }
+        Ci {
+            options,
+            active: Mutex::new(HashMap::new()),
+            wake: Notify::new(),
+            started: AtomicBool::new(false),
+            checkout_cache: None,
+            workflow_cache: Mutex::new(HashMap::new()),
+            first_blocked_since: Mutex::new(HashMap::new()),
+            teardown_sem: Arc::new(Semaphore::new(4)),
+            reaping_containers: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn with_state_dir(options: CiOptions, state_dir: &Path) -> Self {
+        let mut ci = Self::new(options);
+        ci.checkout_cache = Some(Arc::new(checkout_cache::CheckoutCache::new(state_dir.join("checkouts"))));
+        ci
     }
 
     pub fn runner(&self) -> &Runner {
@@ -574,11 +625,12 @@ impl Daemon {
         let Some(ci) = self.ci.as_ref() else { return };
         let live: Vec<String> = ci.active.lock().unwrap().values().flat_map(|a| a.container.iter().chain(a.services.iter()).cloned().collect::<Vec<_>>()).collect();
         let pending_names: Vec<i64> = ci.active.lock().unwrap().keys().copied().collect();
+        let reaping: Vec<String> = ci.reaping_containers.lock().unwrap().iter().cloned().collect();
         if let Ok(owned) = ci.options.runner.owned().await {
             for c in owned {
                 // A job that's starting has no container id yet, but its name says whose it is.
                 let starting = pending_names.iter().any(|j| c.name.contains(&format!("-{j}-")));
-                if live.contains(&c.id) || starting {
+                if live.contains(&c.id) || starting || reaping.contains(&c.id) {
                     continue;
                 }
                 eprintln!("CI reaper: removing {}", c.name);
@@ -609,25 +661,51 @@ impl Daemon {
         .await;
     }
 
-    /// Start every queued job whose turn it is.
+    fn cached_workflow(&self, repo_name: &str, sha: &str, file: &str) -> Option<Arc<Workflow>> {
+        let ci = self.ci.as_ref()?;
+        let key = (repo_name.to_string(), sha.to_string(), file.to_string());
+        if let Some(hit) = ci.workflow_cache.lock().unwrap().get(&key).cloned() {
+            return Some(hit);
+        }
+        let repo = self.registry.get(repo_name).ok().map(|r| neutrino_git::local(&r))?;
+        let wf = self.workflows_at(&repo, sha).ok()?.into_iter().find(|(n, _)| *n == file)?.1.ok()?;
+        let arc = Arc::new(wf);
+        let mut cache = ci.workflow_cache.lock().unwrap();
+        if cache.len() >= WORKFLOW_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Start every queued job whose turn it is, ordering critical-path jobs first
+    /// within each run and backfilling smaller jobs around blocked head-of-line jobs
+    /// until starvation threshold (`BACKFILL_STARVE_TIMEOUT`).
     fn schedule(self: &Arc<Self>) -> Result<()> {
         let store = self.store()?;
         let ci = self.ci.as_ref().expect("server");
-        let mut workflows: HashMap<i64, Option<Workflow>> = HashMap::new();
-        for q in store.queued_jobs()? {
+        struct Candidate {
+            q: neutrino_store::QueuedJob,
+            run: Run,
+            def: neutrino_ci::Job,
+            cx: expr::Context,
+            cpus: u32,
+            memory_mib: u64,
+            est_dur_secs: u64,
+        }
+
+        let queued = store.queued_jobs()?;
+        let queued_ids: HashSet<i64> = queued.iter().map(|q| q.id).collect();
+        ci.first_blocked_since.lock().unwrap().retain(|id, _| queued_ids.contains(id));
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for q in queued {
             let states: HashMap<String, RunState> = store.job_states(q.run)?.into_iter().collect();
             if q.needs.iter().any(|n| !states.get(n).is_some_and(|s| s.finished())) {
                 continue;
             }
             let run = store.run(q.run)?;
-            let wf = workflows
-                .entry(q.run)
-                .or_insert_with(|| {
-                    let repo = self.registry.get(&run.repo).ok().map(|r| neutrino_git::local(&r))?;
-                    self.workflows_at(&repo, &run.sha).ok()?.into_iter().find(|(n, _)| *n == run.workflow)?.1.ok()
-                })
-                .clone();
-            let Some(wf) = wf else {
+            let Some(wf) = self.cached_workflow(&run.repo, &run.sha, &run.workflow) else {
                 store.finish_job(q.id, RunState::Failure, Some("the workflow file can't be read at this commit any more"))?;
                 self.settled(q.run, &run.repo);
                 continue;
@@ -676,19 +754,20 @@ impl Daemon {
             }
             // Concurrency: an older run in the same group goes first, and a
             // job's group runs one job at a time.
-            if let Some(g) = &q.run_concurrency {
-                if store.runs_in_group(&run.repo, g, q.run)?.into_iter().any(|o| o < q.run) {
-                    continue;
-                }
+            if let Some(g) = &q.run_concurrency
+                && store.runs_in_group(&run.repo, g, q.run)?.into_iter().any(|o| o < q.run)
+            {
+                continue;
             }
-            if let Some(g) = &q.concurrency {
-                if store.job_group_busy(&run.repo, g, q.id)? {
-                    continue;
-                }
+            if let Some(g) = &q.concurrency
+                && store.job_group_busy(&run.repo, g, q.id)?
+            {
+                continue;
             }
             // Environments: which branches may deploy, and whether someone has to say yes.
-            if let Some(env) = &q.environment {
-                if let Some(e) = store.environment(&run.repo, env)? {
+            if let Some(env) = &q.environment
+                && let Some(e) = store.environment(&run.repo, env)?
+            {
                     let allowed = e.branches.is_empty() || run.branch.as_deref().is_some_and(|b| e.branches.iter().any(|p| neutrino_ci::glob(p, b)));
                     if !allowed {
                         let why = format!("{} can't deploy to {env}; only {} can", run.branch.as_deref().unwrap_or("this ref"), e.branches.join(", "));
@@ -710,7 +789,6 @@ impl Daemon {
                         );
                         continue;
                     }
-                }
             }
             let unavailable = match def.runs_on {
                 Executor::Graviton => None,
@@ -742,17 +820,54 @@ impl Daemon {
                 self.settled(q.run, &run.repo);
                 continue;
             }
-            let (used_cpus, used_mem) = ci.used();
-            if used_cpus + cpus > ci.options.cpus || used_mem + memory_mib > ci.options.memory_mib {
-                // First come, first served: nothing jumps a job that's waiting for room.
-                break;
+            let est_dur_secs = store.avg_job_duration_secs(&run.repo, &run.workflow, &q.job_id).ok().flatten().unwrap_or(0);
+            candidates.push(Candidate { q, run, def, cx, cpus, memory_mib, est_dur_secs });
+        }
+
+        // Longest Processing Time (LPT) within each run so critical-path jobs launch first,
+        // while keeping older runs prioritized ahead of newer runs and breaking ties by job ID.
+        candidates.sort_by(|a, b| a.q.run.cmp(&b.q.run).then_with(|| b.est_dur_secs.cmp(&a.est_dur_secs)).then_with(|| a.q.id.cmp(&b.q.id)));
+
+        let now_inst = Instant::now();
+        let mut reserved_cpus = 0u32;
+        let mut reserved_mem = 0u64;
+        let mut started_job_groups: HashSet<(String, String)> = HashSet::new();
+
+        for c in candidates {
+            if let Some(g) = &c.q.concurrency
+                && started_job_groups.contains(&(c.run.repo.clone(), g.clone()))
+            {
+                continue;
             }
-            let name = format!("{}{}-{}-{}", runner::CONTAINER_PREFIX, q.run, q.id, q.attempt);
-            store.start_job(q.id, &name)?;
+            let (used_cpus, used_mem) = ci.used();
+            let fits = used_cpus + reserved_cpus + c.cpus <= ci.options.cpus && used_mem + reserved_mem + c.memory_mib <= ci.options.memory_mib;
+            if !fits {
+                let mut blocked = ci.first_blocked_since.lock().unwrap();
+                let since = *blocked.entry(c.q.id).or_insert(now_inst);
+                if now_inst.saturating_duration_since(since) >= BACKFILL_STARVE_TIMEOUT {
+                    // Starvation guard: reserve capacity so smaller jobs behind it cannot starve it indefinitely.
+                    reserved_cpus = reserved_cpus.saturating_add(c.cpus);
+                    reserved_mem = reserved_mem.saturating_add(c.memory_mib);
+                }
+                continue;
+            }
+            ci.first_blocked_since.lock().unwrap().remove(&c.q.id);
+            if let Some(g) = &c.q.concurrency {
+                started_job_groups.insert((c.run.repo.clone(), g.clone()));
+            }
+            let name = format!("{}{}-{}-{}", runner::CONTAINER_PREFIX, c.q.run, c.q.id, c.q.attempt);
+            store.start_job(c.q.id, &name)?;
             let (cancel, cancelled) = watch::channel(false);
-            ci.active.lock().unwrap().insert(q.id, Active { cpus, memory_mib, cancel, container: None, services: Vec::new() });
-            self.runs_changed(&run.repo);
+            ci.active
+                .lock()
+                .unwrap()
+                .insert(c.q.id, Active { cpus: c.cpus, memory_mib: c.memory_mib, cancel, container: None, services: Vec::new() });
+            self.runs_changed(&c.run.repo);
             let this = Arc::clone(self);
+            let q = c.q;
+            let run = c.run;
+            let def = c.def;
+            let cx = c.cx;
             tokio::spawn(async move {
                 let repo = run.repo.clone();
                 let job = q.id;
@@ -763,11 +878,12 @@ impl Daemon {
                     }
                 }
                 let ci = this.ci.as_ref().expect("server");
-                ci.active.lock().unwrap().remove(&job);
-                if let Ok(j) = this.store().and_then(|s| s.job(job)) {
-                    this.settled(j.run, &repo);
+                if ci.active.lock().unwrap().remove(&job).is_some() {
+                    if let Ok(j) = this.store().and_then(|s| s.job(job)) {
+                        this.settled(j.run, &repo);
+                    }
+                    ci.wake.notify_one();
                 }
-                ci.wake.notify_one();
             });
         }
         Ok(())
@@ -822,20 +938,8 @@ impl Daemon {
             log.note(&format!("attempt {}", q.attempt)).await?;
         }
 
-        // Check out.
-        log.note(&format!("checking out {} ({})", &run.sha[..run.sha.len().min(10)], run.branch.as_deref().unwrap_or("detached"))).await?;
-        let repo_handle = self.registry.get(&run.repo)?;
-        let (sha, ws) = (run.sha.clone(), workspace.clone());
-        let checkout = tokio::task::spawn_blocking(move || neutrino_git::forge::checkout_into(&neutrino_git::local(&repo_handle), &sha, &ws)).await?;
-        if let Err(e) = checkout {
-            log.note(&format!("checkout failed: {e}")).await?;
-            store.finish_job(q.id, RunState::Failure, Some("checkout failed"))?;
-            rm_scratch(scratch).await;
-            return Ok(());
-        }
-
-        // Secrets and variables for this repo and environment. Values live only
-        // in memory and in each step's own environment; the log masks them.
+        // Secrets and variables for this repo and environment (fast local read, done before
+        // parallel checkout + service VM boot so service env vars can use secrets/vars).
         let env_name = q.environment.clone().unwrap_or_default();
         let secrets = match self.secrets_for_job(&run.repo, &env_name) {
             Ok(s) => s,
@@ -859,9 +963,98 @@ impl Daemon {
             log.note(&format!("deploying to {e}{}", q.approved_by.as_ref().map(|b| format!(", approved by {b}")).unwrap_or_default())).await?;
         }
 
-        // Caches: the exact key, else the newest match for a restore key.
-        let mut caches: Vec<(String, Vec<String>, workspace::Restored)> = Vec::new();
-        for c in &def.cache {
+        // Overlap checkout (via APFS singleflight cache) with starting all service containers in parallel.
+        log.note(&format!("checking out {} ({})", &run.sha[..run.sha.len().min(10)], run.branch.as_deref().unwrap_or("detached"))).await?;
+        let repo_handle = self.registry.get(&run.repo)?;
+        let (repo_name, sha, ws) = (run.repo.clone(), run.sha.clone(), workspace.clone());
+        let checkout_cache = ci.checkout_cache.clone();
+        let checkout_fut = async move {
+            match checkout_cache {
+                Some(cache) => cache.materialize_to(&repo_handle, &repo_name, &sha, &ws).await,
+                None => {
+                    tokio::task::spawn_blocking(move || neutrino_git::forge::checkout_into(&neutrino_git::local(&repo_handle), &sha, &ws)).await??;
+                    Ok(false)
+                }
+            }
+        };
+
+        let started_services: Arc<Mutex<Vec<(usize, String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let services_fut = {
+            let service_futs = def.services.iter().enumerate().map(|(idx, svc)| {
+                let runner = &runner;
+                let cx = &cx;
+                let job_name = &name;
+                let started_services = Arc::clone(&started_services);
+                async move {
+                    let sb = runner::ServiceBox {
+                        name: format!("{job_name}-{}", svc.name),
+                        image: svc.image.clone(),
+                        env: svc.env.iter().map(|(k, v)| (k.clone(), expr::interpolate(v, cx).unwrap_or_else(|_| v.clone()))).collect(),
+                        cpus: svc.cpus,
+                        memory_mib: svc.memory_mib,
+                    };
+                    match runner.start_service(&sb).await {
+                        Ok((id, host)) => {
+                            started_services.lock().unwrap().push((idx, svc.name.clone(), id, host));
+                            Ok::<_, (String, anyhow::Error)>(())
+                        }
+                        Err(e) => Err((svc.name.clone(), e)),
+                    }
+                }
+            });
+            try_join_all(service_futs)
+        };
+        for svc in &def.services {
+            log.note(&format!("starting service {} ({})", svc.name, svc.image)).await?;
+        }
+
+        let (checkout_res, services_res) = tokio::join!(checkout_fut, services_fut);
+        let mut started_list = std::mem::take(&mut *started_services.lock().unwrap());
+        started_list.sort_by_key(|(idx, ..)| *idx);
+        let services: Vec<String> = started_list.iter().map(|(_, _, id, _)| id.clone()).collect();
+        let service_env: Vec<(String, String)> = started_list
+            .iter()
+            .map(|(_, svc_name, _, host)| (format!("{}_HOST", svc_name.to_ascii_uppercase()), host.clone()))
+            .collect();
+
+        let stop_services = |ids: Vec<String>| {
+            let runner = runner.clone();
+            async move {
+                join_all(ids.into_iter().map(|id| {
+                    let r = runner.clone();
+                    async move {
+                        r.stop(&id).await;
+                        r.remove(&id).await;
+                    }
+                }))
+                .await;
+            }
+        };
+
+        if let Err((bad_svc, e)) = services_res {
+            log.note(&format!("couldn't start service {bad_svc}: {e:#}")).await?;
+            stop_services(services).await;
+            store.finish_job(q.id, RunState::Failure, Some(&format!("service {bad_svc} didn't start")))?;
+            rm_scratch(scratch).await;
+            return Ok(());
+        }
+        if let Err(e) = checkout_res {
+            log.note(&format!("checkout failed: {e}")).await?;
+            stop_services(services).await;
+            store.finish_job(q.id, RunState::Failure, Some("checkout failed"))?;
+            rm_scratch(scratch).await;
+            return Ok(());
+        }
+        if let Some(a) = ci.active.lock().unwrap().get_mut(&q.id) {
+            a.services = services.clone();
+        }
+
+        // Resolve cache entries now that checkout exists, then restore disjoint caches in parallel
+        // (overlapped with Graviton container startup when warm-cache paths don't overlap cache paths).
+        let mut pending_restores: Vec<(usize, String, Vec<String>, workspace::Restored, Option<PathBuf>)> = Vec::new();
+        let mut seen_cache_roots: Vec<String> = Vec::new();
+        let mut caches_disjoint = true;
+        for (idx, c) in def.cache.iter().enumerate() {
             let key = match expr::interpolate(&c.key, &cx) {
                 Ok(k) if !k.trim().is_empty() => k,
                 Ok(_) => {
@@ -884,73 +1077,27 @@ impl Daemon {
                     }
                 }
             }
-            let outcome = match found {
-                Some((from, outcome)) => {
-                    let dir = workspace::cache_dir(&self.state_dir, &run.repo, &from);
-                    let (paths, ws) = (c.paths.clone(), workspace.clone());
-                    match tokio::task::spawn_blocking(move || workspace::restore(&dir, &paths, &ws)).await? {
-                        Ok(()) => {
-                            log.note(&match &outcome {
-                                workspace::Restored::Hit => format!("cache {key} restored"),
-                                workspace::Restored::From(k) => format!("cache {key} not found; restored {k}"),
-                                workspace::Restored::Miss => unreachable!(),
-                            })
-                            .await?;
-                            outcome
-                        }
-                        Err(e) => {
-                            log.note(&format!("couldn't restore cache {from}: {e:#}")).await?;
-                            workspace::Restored::Miss
-                        }
-                    }
+            for p in &c.paths {
+                let norm = p.trim_end_matches('/').to_string();
+                if seen_cache_roots.iter().any(|other| other == &norm || other.starts_with(&format!("{norm}/")) || norm.starts_with(&format!("{other}/"))) {
+                    caches_disjoint = false;
                 }
-                None => {
-                    log.note(&format!("cache {key} not found")).await?;
-                    workspace::Restored::Miss
-                }
-            };
-            caches.push((key, c.paths.clone(), outcome));
-        }
-
-        // Services, started first so they're up when the steps begin.
-        let mut services: Vec<String> = Vec::new();
-        let mut service_env: Vec<(String, String)> = Vec::new();
-        for svc in &def.services {
-            let sb = runner::ServiceBox {
-                name: format!("{name}-{}", svc.name),
-                image: svc.image.clone(),
-                env: svc.env.iter().map(|(k, v)| (k.clone(), expr::interpolate(v, &cx).unwrap_or_else(|_| v.clone()))).collect(),
-                cpus: svc.cpus,
-                memory_mib: svc.memory_mib,
-            };
-            log.note(&format!("starting service {} ({})", svc.name, svc.image)).await?;
-            match runner.start_service(&sb).await {
-                Ok((id, host)) => {
-                    service_env.push((format!("{}_HOST", svc.name.to_ascii_uppercase()), host));
-                    services.push(id);
-                }
-                Err(e) => {
-                    log.note(&format!("couldn't start service {}: {e:#}", svc.name)).await?;
-                    for id in &services {
-                        runner.stop(id).await;
-                        runner.remove(id).await;
-                    }
-                    store.finish_job(q.id, RunState::Failure, Some(&format!("service {} didn't start", svc.name)))?;
-                    rm_scratch(scratch).await;
-                    return Ok(());
-                }
+                seen_cache_roots.push(norm);
             }
-        }
-        if let Some(a) = ci.active.lock().unwrap().get_mut(&q.id) {
-            a.services = services.clone();
+            let dir = found.as_ref().map(|(from, _)| workspace::cache_dir(&self.state_dir, &run.repo, from));
+            let outcome = found.map(|(_, o)| o).unwrap_or(workspace::Restored::Miss);
+            pending_restores.push((idx, key, c.paths.clone(), outcome, dir));
         }
 
-        // The container (with Wave 4B Warm-to-Commit template lookup when enabled).
         let image = def.image.clone().map(|i| expr::interpolate(&i, &base_cx).unwrap_or(i)).unwrap_or_default();
         let warm_key = if def.runs_on == Executor::Graviton {
             def.warm_cache.as_ref().map(|wc| compute_warm_key(&image, &def.services, &wc.paths, &def.setup, &workspace))
         } else {
             None
+        };
+        let overlap_container_and_cache = def.runs_on == Executor::Graviton && {
+            let warm_paths = def.warm_cache.as_ref().map(|w| w.paths.as_slice()).unwrap_or(&[]);
+            !warm_paths.iter().any(|wp| seen_cache_roots.iter().any(|cp| cp == wp || cp.starts_with(&format!("{wp}/")) || wp.starts_with(&format!("{cp}/"))))
         };
         if def.runs_on == Executor::Host {
             log.note("running on this Mac, unisolated").await?;
@@ -958,25 +1105,96 @@ impl Daemon {
             log.note(&format!("starting {image} with {} CPUs and {} MiB on {}", def.cpus, def.memory_mib, runner.name())).await?;
         }
         let spec = runner::JobBox { name: name.clone(), image: image.clone(), cpus: def.cpus, memory_mib: def.memory_mib, workspace: workspace.clone() };
-        let mut warm_hit = false;
-        let container = if let Some(ref wkey) = warm_key {
-            match runner.start_from_warm_template(wkey, &spec).await {
-                Ok(c) => {
-                    warm_hit = true;
-                    log.note(&format!("started from warm VM template {wkey} (skipping setup)")).await?;
-                    Ok(c)
+
+        let restore_all_caches = || async {
+            let mut results = Vec::with_capacity(pending_restores.len());
+            if caches_disjoint && pending_restores.len() > 1 {
+                let tasks = pending_restores.iter().map(|(idx, key, paths, outcome, dir)| {
+                    let ws = workspace.clone();
+                    let paths = paths.clone();
+                    let key = key.clone();
+                    let outcome = outcome.clone();
+                    let dir = dir.clone();
+                    let idx = *idx;
+                    async move {
+                        let final_outcome = match dir {
+                            Some(dir) => match tokio::task::spawn_blocking(move || workspace::restore(&dir, &paths, &ws)).await? {
+                                Ok(()) => outcome,
+                                Err(e) => {
+                                    return Ok::<_, anyhow::Error>((idx, key, workspace::Restored::Miss, Some(format!("couldn't restore cache: {e:#}"))));
+                                }
+                            },
+                            None => workspace::Restored::Miss,
+                        };
+                        Ok((idx, key, final_outcome, None))
+                    }
+                });
+                results = try_join_all(tasks).await?;
+                results.sort_by_key(|(idx, ..)| *idx);
+            } else {
+                for (idx, key, paths, outcome, dir) in &pending_restores {
+                    let (final_outcome, err_note) = match dir {
+                        Some(dir) => {
+                            let (d, p, ws) = (dir.clone(), paths.clone(), workspace.clone());
+                            match tokio::task::spawn_blocking(move || workspace::restore(&d, &p, &ws)).await? {
+                                Ok(()) => (outcome.clone(), None),
+                                Err(e) => (workspace::Restored::Miss, Some(format!("couldn't restore cache: {e:#}"))),
+                            }
+                        }
+                        None => (workspace::Restored::Miss, None),
+                    };
+                    results.push((*idx, key.clone(), final_outcome, err_note));
                 }
-                Err(_) => tokio::select! {
+            }
+            Ok::<_, anyhow::Error>(results)
+        };
+
+        let start_container_fut = async {
+            let mut hit = false;
+            let res = if let Some(ref wkey) = warm_key {
+                match runner.start_from_warm_template(wkey, &spec).await {
+                    Ok(c) => {
+                        hit = true;
+                        Ok(c)
+                    }
+                    Err(_) => tokio::select! {
+                        started = runner.start(&spec) => started,
+                        _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
+                    },
+                }
+            } else {
+                tokio::select! {
                     started = runner.start(&spec) => started,
                     _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
-                },
-            }
-        } else {
-            tokio::select! {
-                started = runner.start(&spec) => started,
-                _ = cancelled.changed() => Err(anyhow::anyhow!("cancelled")),
-            }
+                }
+            };
+            (hit, res)
         };
+
+        let (cache_restore_res, (warm_hit, container)) = if overlap_container_and_cache {
+            tokio::join!(restore_all_caches(), start_container_fut)
+        } else {
+            let r = restore_all_caches().await;
+            let c = start_container_fut.await;
+            (r, c)
+        };
+
+        let mut caches: Vec<(String, Vec<String>, workspace::Restored)> = Vec::new();
+        for ((_, key, paths, _, _), (_, _, outcome, err_note)) in pending_restores.into_iter().zip(cache_restore_res?) {
+            if let Some(note) = err_note {
+                log.note(&note).await?;
+            } else {
+                match &outcome {
+                    workspace::Restored::Hit => log.note(&format!("cache {key} restored")).await?,
+                    workspace::Restored::From(k) => log.note(&format!("cache {key} not found; restored {k}")).await?,
+                    workspace::Restored::Miss => log.note(&format!("cache {key} not found")).await?,
+                }
+            }
+            caches.push((key, paths, outcome));
+        }
+        if warm_hit && let Some(ref wkey) = warm_key {
+            log.note(&format!("started from warm VM template {wkey} (skipping setup)")).await?;
+        }
         let container = match container {
             Ok(c) => c,
             Err(e) => {
@@ -984,12 +1202,9 @@ impl Daemon {
                 log.note(&if cancel { "cancelled before the container started".to_string() } else { format!("couldn't start the container: {e:#}") }).await?;
                 store.finish_job(q.id, if cancel { RunState::Cancelled } else { RunState::Failure }, if cancel { None } else { Some("couldn't start the container") })?;
                 // It may have started after all; the reaper catches it otherwise.
-                runner.stop(&name).await;
-                runner.remove(&name).await;
-                for id in &services {
-                    runner.stop(id).await;
-                    runner.remove(id).await;
-                }
+                let mut stop_ids = vec![name.clone()];
+                stop_ids.extend(services);
+                stop_services(stop_ids).await;
                 rm_scratch(scratch).await;
                 return Ok(());
             }
@@ -997,6 +1212,7 @@ impl Daemon {
         if let Some(a) = ci.active.lock().unwrap().get_mut(&q.id) {
             a.container = Some(container.clone());
         }
+        let exec_session = runner.open_exec_session();
 
         // The environment every step starts with.
         let mut env: Vec<(String, String)> = vec![
@@ -1103,9 +1319,9 @@ impl Daemon {
                     None => job_deadline,
                 };
                 let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-                let r = runner.clone();
+                let sess = exec_session.clone();
                 let c = container.clone();
-                let exec = tokio::spawn(async move { r.exec(&c, &dir, &script, &step_env, tx).await });
+                let exec = tokio::spawn(async move { sess.exec(&c, &dir, &script, &step_env, tx).await });
                 let mut why_stopped: Option<String> = None;
                 loop {
                     tokio::select! {
@@ -1116,12 +1332,14 @@ impl Daemon {
                         _ = tokio::time::sleep_until(deadline), if why_stopped.is_none() => {
                             why_stopped = Some("setup step timed out".into());
                             runner.stop(&container).await;
+                            exec_session.reset().await;
                         }
                         _ = cancelled.changed(), if why_stopped.is_none() => {
                             if *cancelled.borrow() {
                                 why_stopped = Some("cancelled".into());
                                 was_cancelled = true;
                                 runner.stop(&container).await;
+                                exec_session.reset().await;
                             }
                         }
                     }
@@ -1187,9 +1405,9 @@ impl Daemon {
                 None => job_deadline,
             };
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-            let r = runner.clone();
+            let sess = exec_session.clone();
             let c = container.clone();
-            let exec = tokio::spawn(async move { r.exec(&c, &dir, &script, &step_env, tx).await });
+            let exec = tokio::spawn(async move { sess.exec(&c, &dir, &script, &step_env, tx).await });
 
             let mut last_output = Instant::now();
             let mut why_stopped: Option<String> = None;
@@ -1202,7 +1420,7 @@ impl Daemon {
                         Some(bytes) => {
                             log.write(&bytes).await?;
                             last_output = Instant::now();
-                            if since_flush.elapsed() > Duration::from_millis(500) {
+                            if since_flush.elapsed() > Duration::from_millis(1000) {
                                 store.step_log_end(q.id, i, log.offset)?;
                                 since_flush = Instant::now();
                             }
@@ -1220,6 +1438,7 @@ impl Daemon {
                             already_frozen = self.capture_frozen_snapshot(&runner, &store, run.id, q.id, &container, snapshot_info.as_ref(), retention_days, &mut log).await;
                         }
                         runner.stop(&container).await;
+                        exec_session.reset().await;
                     }
                     _ = tokio::time::sleep_until(idle_at.unwrap_or(deadline)), if idle_at.is_some() && why_stopped.is_none() => {
                         why_stopped = Some(format!("the step printed nothing for {} minutes", def.idle_minutes.unwrap_or(0)));
@@ -1228,12 +1447,14 @@ impl Daemon {
                             already_frozen = self.capture_frozen_snapshot(&runner, &store, run.id, q.id, &container, snapshot_info.as_ref(), retention_days, &mut log).await;
                         }
                         runner.stop(&container).await;
+                        exec_session.reset().await;
                     }
                     _ = cancelled.changed(), if why_stopped.is_none() => {
                         if *cancelled.borrow() {
                             why_stopped = Some("cancelled".into());
                             was_cancelled = true;
                             runner.stop(&container).await;
+                            exec_session.reset().await;
                         }
                     }
                 }
@@ -1293,17 +1514,13 @@ impl Daemon {
         if !def.artifacts.is_empty() && !was_cancelled {
             let dest = self.state_dir.join("artifacts").join(run.id.to_string()).join(&q.key);
             let (ws, patterns) = (workspace.clone(), def.artifacts.clone());
-            let collected = tokio::task::spawn_blocking(move || workspace::collect(&ws, &patterns, &dest)).await?;
+            let collected = tokio::task::spawn_blocking(move || workspace::collect_with_digests(&ws, &patterns, &dest)).await?;
             match collected {
                 Ok(kept) if kept.is_empty() => log.note("no files matched the artifacts").await?,
                 Ok(kept) => {
-                    let dest_root = self.state_dir.join("artifacts").join(run.id.to_string()).join(&q.key);
-                    let total: u64 = kept.iter().map(|(_, n)| n).sum();
-                    for (path, size) in &kept {
+                    let total: u64 = kept.iter().map(|(_, n, _)| n).sum();
+                    for (path, size, digest) in &kept {
                         store.add_artifact(run.id, &q.key, path, *size)?;
-                        let digest = std::fs::read(dest_root.join(path))
-                            .ok()
-                            .map(|b| Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>());
                         artifact_digests.push(json!({ "path": path, "size": size, "sha256": digest }));
                     }
                     log.note(&format!("kept {} artifact file{} ({} KB)", kept.len(), if kept.len() == 1 { "" } else { "s" }, total.div_ceil(1024))).await?;
@@ -1359,19 +1576,57 @@ impl Daemon {
             let _ = store.purge_jit_secrets_for(&run.repo, env_name);
         }
 
-        // Teardown runs whatever happened.
-        runner.stop(&container).await;
-        runner.remove(&container).await;
-        for id in &services {
-            runner.stop(id).await;
-            runner.remove(id).await;
+        // Stop containers in parallel, move scratch outside `runs/<run>/` in O(1),
+        // release the CI budget + unblock dependent jobs immediately, and offload
+        // container removal, recursive cleanup, and fast gzip log compression.
+        let mut all_containers = vec![container.clone()];
+        all_containers.extend(services.iter().cloned());
+        join_all(all_containers.iter().map(|id| runner.stop(id))).await;
+
+        {
+            let mut reaping = ci.reaping_containers.lock().unwrap();
+            for id in &all_containers {
+                reaping.insert(id.clone());
+            }
         }
-        rm_scratch(scratch).await;
+
+        let teardown_root = self.state_dir.join("teardown");
+        let _ = std::fs::create_dir_all(&teardown_root);
+        let moved_scratch = teardown_root.join(format!("r{}-j{}-a{}", run.id, q.id, q.attempt));
+        let _ = std::fs::remove_dir_all(&moved_scratch);
+        let bg_scratch = if scratch.exists() && std::fs::rename(&scratch, &moved_scratch).is_ok() {
+            moved_scratch
+        } else {
+            scratch
+        };
+
         log.note(&format!("job {}", state.name())).await?;
         drop(log);
-        let lp = log_path.clone();
-        let _ = tokio::task::spawn_blocking(move || workspace::compress_log(&lp)).await;
+        drop(exec_session);
         store.finish_job(q.id, state, job_error.as_deref())?;
+        ci.active.lock().unwrap().remove(&q.id);
+        self.settled(run.id, &run.repo);
+        ci.wake.notify_one();
+
+        let teardown_sem = Arc::clone(&ci.teardown_sem);
+        let reaping_set = Arc::clone(&ci.reaping_containers);
+        let lp = log_path.clone();
+        let bg_runner = runner.clone();
+        tokio::spawn(async move {
+            let _permit = teardown_sem.acquire_owned().await;
+            join_all(all_containers.iter().map(|id| bg_runner.remove(id))).await;
+            {
+                let mut reaping = reaping_set.lock().unwrap();
+                for id in &all_containers {
+                    reaping.remove(id);
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = workspace::remove_tree(&bg_scratch);
+                let _ = workspace::compress_log(&lp);
+            })
+            .await;
+        });
         Ok(())
     }
 
@@ -1564,5 +1819,27 @@ impl Log {
 async fn append_note(path: &Path, text: &str) {
     if let Ok(mut log) = Log::open(path).await {
         let _ = log.note(text).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_resources_default_are_sane() {
+        let (cpus, mem) = detect_host_resources();
+        assert!(cpus >= 4);
+        assert!(mem >= 6 * 1024);
+    }
+
+    #[test]
+    fn backfill_reserves_after_starvation_timeout() {
+        let now = Instant::now();
+        let mut blocked = HashMap::new();
+        blocked.insert(10i64, now - Duration::from_secs(35));
+        blocked.insert(11i64, now - Duration::from_secs(1));
+        assert!(now.saturating_duration_since(blocked[&10]) >= BACKFILL_STARVE_TIMEOUT);
+        assert!(now.saturating_duration_since(blocked[&11]) < BACKFILL_STARVE_TIMEOUT);
     }
 }

@@ -5,14 +5,23 @@
 //! APFS (instant, and no space until a file changes), so it works the same
 //! whether steps run in a VM or as plain processes.
 
+use std::ffi::{CString, c_char, c_int};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+}
 
 /// Minimum log size before compressing a finished job's log to `.log.gz`.
 const MIN_COMPRESS_LOG_BYTES: u64 = 4096;
@@ -34,28 +43,92 @@ pub fn cache_dir(state: &Path, repo: &str, key: &str) -> PathBuf {
     state.join("cache").join(repo).join(h)
 }
 
-/// Copy `from` to `to` (a file or a folder), cloning where the disk can.
+#[cfg(target_os = "macos")]
+fn clonefile_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(s) = CString::new(src.as_os_str().as_bytes()) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in src path"));
+    };
+    let Ok(d) = CString::new(dst.as_os_str().as_bytes()) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in dst path"));
+    };
+    let rc = unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn copy_tree_recursive(from: &Path, to: &Path) -> Result<u64> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(from).with_context(|| format!("reading {}", from.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        #[cfg(target_os = "macos")]
+        if clonefile_once(from, to).is_ok() {
+            return Ok(0);
+        }
+        let target = std::fs::read_link(from)?;
+        std::os::unix::fs::symlink(target, to)?;
+        return Ok(0);
+    }
+    if ft.is_dir() {
+        std::fs::create_dir_all(to)?;
+        let mut total = 0u64;
+        let entries = std::fs::read_dir(from).with_context(|| format!("reading dir {}", from.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            total += copy_tree_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        let mode = meta.permissions().mode();
+        let _ = std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode));
+        return Ok(total);
+    }
+    let len = meta.len();
+    #[cfg(target_os = "macos")]
+    {
+        if clonefile_once(from, to).is_ok() {
+            return Ok(len);
+        }
+    }
+    std::fs::copy(from, to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    let _ = std::fs::set_permissions(to, meta.permissions());
+    Ok(len)
+}
+
+#[cfg(not(unix))]
+fn copy_tree_recursive(from: &Path, to: &Path) -> Result<u64> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            total += copy_tree_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(total);
+    }
+    std::fs::copy(from, to)?;
+    Ok(meta.len())
+}
+
+/// Copy `from` to `to` (a file, symlink, or folder), cloning on APFS with `clonefile(2)`
+/// without spawning `/bin/cp`, falling back to regular copy across filesystems.
+/// Returns total logical file bytes copied.
 pub fn clone(from: &Path, to: &Path) -> Result<()> {
+    clone_counted(from, to).map(|_| ())
+}
+
+fn clone_counted(from: &Path, to: &Path) -> Result<u64> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let run = |clone: bool| {
-        let mut cmd = Command::new("/bin/cp");
-        if clone {
-            cmd.arg("-c");
-        }
-        cmd.arg("-R").arg(from).arg(to).output()
-    };
-    let out = run(true).context("running cp")?;
-    if out.status.success() {
-        return Ok(());
+    if to.symlink_metadata().is_ok() {
+        let _ = remove_tree(to);
     }
-    // Not APFS, or across volumes: copy plainly.
-    let out = run(false).context("running cp")?;
-    if !out.status.success() {
-        bail!("copying {} failed: {}", from.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
+    copy_tree_recursive(from, to)
 }
 
 pub fn size_of(path: &Path) -> u64 {
@@ -150,7 +223,7 @@ pub fn compress_log(log: &Path) -> Result<bool> {
     let res = (|| -> Result<u64> {
         let mut src = BufReader::new(std::fs::File::open(log)?);
         let dst = std::fs::File::create(&tmp)?;
-        let mut enc = GzEncoder::new(BufWriter::new(dst), Compression::best());
+        let mut enc = GzEncoder::new(BufWriter::new(dst), Compression::fast());
         std::io::copy(&mut src, &mut enc)?;
         let mut inner = enc.finish()?;
         inner.flush()?;
@@ -270,22 +343,24 @@ pub fn restore(dir: &Path, paths: &[String], workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save the workspace's paths as a cache, replacing what was there. Returns its size.
+/// Save the workspace's paths as a cache, replacing what was there. Returns its size
+/// accumulated during the copy without a second tree walk.
 pub fn save(dir: &Path, paths: &[String], workspace: &Path) -> Result<u64> {
     let tmp = dir.with_extension("saving");
     let _ = remove_tree(&tmp);
     std::fs::create_dir_all(&tmp)?;
+    let mut total = 0u64;
     for p in paths {
         validate_rel_path(p)?;
         let src = workspace.join(p);
         if src.exists() {
             ensure_contained(workspace, &src)?;
-            clone(&src, &tmp.join(p))?;
+            total += clone_counted(&src, &tmp.join(p))?;
         }
     }
     let _ = remove_tree(dir);
     std::fs::rename(&tmp, dir)?;
-    Ok(size_of(dir))
+    Ok(total)
 }
 
 /// Every file in the workspace one of the patterns names: a file, a folder
@@ -316,13 +391,28 @@ pub fn matching_files(workspace: &Path, patterns: &[String]) -> Vec<String> {
     out
 }
 
-/// Copy artifacts out of the workspace into `dest`. Returns each file and its size.
-pub fn collect(workspace: &Path, patterns: &[String], dest: &Path) -> Result<Vec<(String, u64)>> {
+/// Copy artifacts out of the workspace into `dest` and stream-compute their SHA-256 digests
+/// without reading entire files into memory. Returns `(rel_path, size_bytes, sha256_hex)`.
+pub fn collect_with_digests(workspace: &Path, patterns: &[String], dest: &Path) -> Result<Vec<(String, u64, String)>> {
     let mut kept = Vec::new();
     for f in matching_files(workspace, patterns) {
         let from = workspace.join(&f);
-        clone(&from, &dest.join(&f))?;
-        kept.push((f.clone(), std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0)));
+        let target = dest.join(&f);
+        clone(&from, &target)?;
+        let mut file = BufReader::new(std::fs::File::open(&target).with_context(|| format!("opening artifact {}", target.display()))?);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            hasher.update(&buf[..n]);
+        }
+        let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        kept.push((f, size, digest));
     }
     Ok(kept)
 }
@@ -350,8 +440,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(fresh.join("target/debug/app")).unwrap(), "binary");
 
         let out = dir.path().join("artifacts");
-        let kept = collect(&ws, &["dist/*.zip".into(), "target".into()], &out).unwrap();
-        assert_eq!(kept, vec![("dist/a.zip".to_string(), 3), ("target/debug/app".to_string(), 6)]);
+        let kept = collect_with_digests(&ws, &["dist/*.zip".into(), "target".into()], &out).unwrap();
+        assert_eq!(
+            kept.iter().map(|(p, sz, _)| (p.clone(), *sz)).collect::<Vec<_>>(),
+            vec![("dist/a.zip".to_string(), 3), ("target/debug/app".to_string(), 6)]
+        );
         assert!(out.join("target/debug/app").exists() && !out.join("dist/notes.txt").exists());
     }
 
@@ -421,5 +514,36 @@ mod tests {
             std::os::unix::fs::symlink(&outside, ws.join("leak")).unwrap();
             assert!(save(&cache, &["leak".into()], &ws).is_err(), "symlink escaping workspace must fail");
         }
+    }
+
+    #[test]
+    fn clone_and_collect_with_digests_preserve_trees_and_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(src.join("nested/b.bin"), b"world").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", src.join("link.txt")).unwrap();
+
+        clone(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "hello\n");
+        assert_eq!(std::fs::read(dst.join("nested/b.bin")).unwrap(), b"world");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(dst.join("link.txt")).unwrap(), PathBuf::from("a.txt"));
+
+        // Mutating clone leaves original untouched.
+        std::fs::write(dst.join("a.txt"), "mutated").unwrap();
+        assert_eq!(std::fs::read_to_string(src.join("a.txt")).unwrap(), "hello\n");
+
+        let out = dir.path().join("out");
+        let kept = collect_with_digests(&src, &["*.txt".into(), "nested".into()], &out).unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].0, "a.txt");
+        assert_eq!(kept[0].1, 6);
+        assert_eq!(kept[0].2, "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03");
+        assert_eq!(kept[1].0, "nested/b.bin");
+        assert_eq!(kept[1].1, 5);
     }
 }

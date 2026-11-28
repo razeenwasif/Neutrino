@@ -261,7 +261,7 @@ impl Daemon {
             Role::Workstation => None,
         };
         let ci = match options.role {
-            Role::Server => Some(ci::Ci::new(options.ci.clone())),
+            Role::Server => Some(ci::Ci::with_state_dir(options.ci.clone(), state_dir)),
             Role::Workstation => None,
         };
         let vault = match options.role {

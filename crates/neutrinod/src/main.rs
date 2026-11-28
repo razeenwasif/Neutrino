@@ -34,12 +34,12 @@ struct Args {
     /// Server: display/Bonjour name for the remote endpoint instead of the system computer name.
     #[arg(long)]
     remote_name: Option<String>,
-    /// Server: CPUs CI jobs may use at once.
-    #[arg(long, default_value_t = 4)]
-    ci_cpus: u32,
-    /// Server: memory CI jobs may use at once (512M, 6G).
-    #[arg(long, default_value = "6G")]
-    ci_memory: String,
+    /// Server: CPUs CI jobs may use at once (defaults to host cores - 2, min 4).
+    #[arg(long)]
+    ci_cpus: Option<u32>,
+    /// Server: memory CI jobs may use at once, e.g. 512M, 6G (defaults to half host RAM, min 6G).
+    #[arg(long)]
+    ci_memory: Option<String>,
     /// Server: gravitond's socket. Default `$GRAVITON_SOCKET`, else Graviton.app's.
     #[arg(long)]
     graviton_socket: Option<PathBuf>,
@@ -120,9 +120,12 @@ async fn run(args: Args, socket: PathBuf) -> Result<()> {
                     socket: args.graviton_socket.clone().unwrap_or_else(neutrinod::ci::runner::graviton_socket),
                 })
             },
-            cpus: args.ci_cpus.max(1),
-            memory_mib: neutrino_ci::workflow::parse_memory(&args.ci_memory)
-                .ok_or_else(|| anyhow::anyhow!("--ci-memory {:?} should look like 512M or 6G", args.ci_memory))?,
+            cpus: args.ci_cpus.map(|c| c.max(1)).unwrap_or_else(|| neutrinod::ci::CiOptions::default().cpus),
+            memory_mib: match &args.ci_memory {
+                Some(m) => neutrino_ci::workflow::parse_memory(m)
+                    .ok_or_else(|| anyhow::anyhow!("--ci-memory {:?} should look like 512M or 6G", m))?,
+                None => neutrinod::ci::CiOptions::default().memory_mib,
+            },
             minute: std::time::Duration::from_secs(60),
             cache_mib: neutrino_ci::workflow::parse_memory(&args.ci_cache)
                 .ok_or_else(|| anyhow::anyhow!("--ci-cache {:?} should look like 512M or 10G", args.ci_cache))?,

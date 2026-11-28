@@ -95,6 +95,20 @@ impl Daemon {
             store.clear_job_frozen_snapshot(job_id)?;
             snap_total = snap_total.saturating_sub(size);
         }
+        if let Some(cache) = &ci.checkout_cache {
+            let _ = cache.prune(2 * 1024 * 1024 * 1024, 20);
+        }
+        let teardown_dir = self.state_dir.join("teardown");
+        if let Ok(entries) = std::fs::read_dir(&teardown_dir) {
+            let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            for entry in entries.flatten() {
+                if let Ok(m) = entry.metadata()
+                    && m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH) < cutoff
+                {
+                    let _ = super::workspace::remove_tree(&entry.path());
+                }
+            }
+        }
         self.compress_finished_logs();
         let _ = store.optimize();
         Ok(())

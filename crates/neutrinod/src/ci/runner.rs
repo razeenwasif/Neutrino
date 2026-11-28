@@ -105,6 +105,14 @@ impl Runner {
         }
     }
 
+    /// Open a persistent step execution session for a single job's sequential steps.
+    pub fn open_exec_session(&self) -> ExecSession {
+        match self {
+            Runner::Graviton(g) => ExecSession::Graviton(Arc::new(g.exec_session())),
+            Runner::Local(l) => ExecSession::Local(l.clone()),
+        }
+    }
+
     /// Stop a container (what's running in it dies); fine if it already stopped.
     pub async fn stop(&self, container: &str) {
         match self {
@@ -163,6 +171,60 @@ impl Runner {
         match self {
             Runner::Graviton(g) => g.start_from_warm_template(key, b).await,
             Runner::Local(l) => l.start_from_warm_template(key, b),
+        }
+    }
+}
+
+/// Persistent exec session bound to a single job so consecutive steps reuse
+/// the underlying Graviton Unix socket without per-step reconnect overhead.
+#[derive(Clone)]
+pub enum ExecSession {
+    Graviton(Arc<GravitonExecSession>),
+    Local(Local),
+}
+
+impl ExecSession {
+    pub async fn exec(&self, container: &str, dir: &str, script: &str, env: &[(String, String)], out: mpsc::Sender<Vec<u8>>) -> Result<i32> {
+        match self {
+            ExecSession::Graviton(s) => s.exec(container, dir, script, env, out).await,
+            ExecSession::Local(l) => l.exec(container, dir, script, env, out).await,
+        }
+    }
+
+    /// Discard any cached connection (e.g. after timeout/cancellation kills the container).
+    pub async fn reset(&self) {
+        if let ExecSession::Graviton(s) = self {
+            s.reset().await;
+        }
+    }
+}
+
+pub struct GravitonExecSession {
+    client: Graviton,
+    conn: tokio::sync::Mutex<Option<(tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>, tokio::net::unix::OwnedWriteHalf)>>,
+}
+
+impl GravitonExecSession {
+    pub async fn reset(&self) {
+        *self.conn.lock().await = None;
+    }
+
+    pub async fn exec(&self, container: &str, dir: &str, script: &str, env: &[(String, String)], out: mpsc::Sender<Vec<u8>>) -> Result<i32> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            let stream = self.client.connect().await?;
+            let (read, write) = stream.into_split();
+            *guard = Some((BufReader::new(read).lines(), write));
+        }
+        let (lines, write) = guard.as_mut().expect("just initialized");
+        let res = Graviton::exec_on_conn(container, dir, script, env, out.clone(), lines, write).await;
+        match res {
+            Ok(code) => Ok(code),
+            Err(e) => {
+                // Connection might have closed cleanly or errored; drop cached socket.
+                *guard = None;
+                Err(e)
+            }
         }
     }
 }
@@ -304,9 +366,14 @@ impl Graviton {
         if let Some(ip) = c.ip_address.filter(|ip| !ip.is_empty()) {
             return Ok((c.id, ip));
         }
-        // The address arrives once the guest's network is up.
-        for _ in 0..80 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        // The address arrives once the guest's network is up; poll fast at first.
+        const BACKOFF_MS: &[u64] = &[25, 25, 50, 50, 100, 100, 200];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut step = 0usize;
+        while tokio::time::Instant::now() < deadline {
+            let delay = BACKOFF_MS.get(step).copied().unwrap_or(250);
+            step += 1;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             let v = self.call(json!({ "method": "list_containers" })).await?;
             let list: Vec<Container> = serde_json::from_value(v["data"].clone()).unwrap_or_default();
             if let Some(found) = list.into_iter().find(|x| x.id == c.id) {
@@ -322,9 +389,28 @@ impl Graviton {
         bail!("service {} never got a network address", b.name)
     }
 
+    /// Persistent exec session reusing a single Unix socket across a job's steps.
+    pub fn exec_session(&self) -> GravitonExecSession {
+        GravitonExecSession { client: self.clone(), conn: tokio::sync::Mutex::new(None) }
+    }
+
     async fn exec(&self, container: &str, dir: &str, script: &str, env: &[(String, String)], out: mpsc::Sender<Vec<u8>>) -> Result<i32> {
         let stream = self.connect().await?;
-        let (read, mut write) = stream.into_split();
+        let (read, write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut write = write;
+        Self::exec_on_conn(container, dir, script, env, out, &mut lines, &mut write).await
+    }
+
+    async fn exec_on_conn(
+        container: &str,
+        dir: &str,
+        script: &str,
+        env: &[(String, String)],
+        out: mpsc::Sender<Vec<u8>>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) -> Result<i32> {
         let cmd_script = shell_script(WORKSPACE, dir, script)?;
         let request = json!({
             "method": "exec",
@@ -336,7 +422,6 @@ impl Graviton {
             }
         });
         write.write_all(format!("{request}\n").as_bytes()).await?;
-        let mut lines = BufReader::new(read).lines();
         while let Some(line) = lines.next_line().await? {
             let v: Value = serde_json::from_str(&line).context("reading gravitond's output")?;
             match v["type"].as_str() {

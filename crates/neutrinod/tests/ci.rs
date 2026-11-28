@@ -642,3 +642,71 @@ async fn provenance_chain_and_jit_secret_lifecycle() {
 
     stop.send(()).ok();
 }
+
+#[tokio::test]
+async fn backfill_scheduler_runs_small_job_behind_blocked_large_job() {
+    unsafe { std::env::set_var("NEUTRINO_HOOK_EXE", env!("CARGO_BIN_EXE_neutrinod")) };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sock = root.join("s.sock");
+    let options = neutrinod::Options {
+        role: neutrinod::Role::Server,
+        remote_port: None,
+        advertise: false,
+        ci: neutrinod::ci::CiOptions {
+            runner: neutrinod::ci::Runner::Local(Default::default()),
+            cpus: 4,
+            memory_mib: 4096,
+            minute: Duration::from_secs(1),
+            ..Default::default()
+        },
+        vault: neutrino_vault::KeyStore::File(root.join("vault.key")),
+        ..Default::default()
+    };
+    let daemon = neutrinod::Daemon::with(&root.join("server"), options).unwrap();
+    let (stop, stop_rx) = tokio::sync::oneshot::channel();
+    let d = Arc::clone(&daemon);
+    let s = sock.clone();
+    tokio::spawn(async move {
+        neutrinod::serve(d, &s, async {
+            let _ = stop_rx.await;
+        })
+        .await
+        .unwrap()
+    });
+    while !sock.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let hosted = match call(&sock, Request::CreateHosted { name: "app".into(), description: None }).await {
+        Response::Repo(r) => r,
+        other => panic!("{other:?}"),
+    };
+
+    let wc = root.join("wc");
+    std::fs::create_dir_all(wc.join(".neutrino/workflows")).unwrap();
+    git(&wc, &["init", "-q", "-b", "main"]);
+    // Job 1 holds 1 CPU for ~1.5s; Job 2 needs 4 CPUs (blocked); Job 3 needs 1 CPU
+    // and should backfill immediately and finish before Job 2 even starts.
+    std::fs::write(
+        wc.join(".neutrino/workflows/backfill.yml"),
+        "on: push\njobs:\n  holder:\n    image: alpine:3.20\n    resources: { cpus: 1, memory: 256M }\n    steps:\n      - run: sleep 1.5\n  heavy:\n    image: alpine:3.20\n    resources: { cpus: 4, memory: 256M }\n    steps:\n      - run: echo heavy\n  tiny:\n    image: alpine:3.20\n    resources: { cpus: 1, memory: 256M }\n    steps:\n      - run: echo backfilled\n",
+    )
+    .unwrap();
+    git(&wc, &["add", "."]);
+    git(&wc, &["commit", "-q", "-m", "backfill"]);
+    git(&wc, &["remote", "add", "origin", &hosted.path]);
+    assert!(push(&wc, &["push", "-q", "origin", "main"]).await.0);
+
+    let run = runs(&sock, &hosted.id).await[0].id;
+    let done = finished(&sock, &hosted.id, run).await;
+    assert_eq!(done.run.state, RunState::Success);
+    let holder = job(&done, "holder");
+    let heavy = job(&done, "heavy");
+    let tiny = job(&done, "tiny");
+    assert!(
+        tiny.finished_at.unwrap_or(i64::MAX) <= heavy.started_at.unwrap_or(0),
+        "tiny={tiny:?} should backfill before heavy={heavy:?} (holder={holder:?})"
+    );
+
+    stop.send(()).ok();
+}

@@ -516,6 +516,27 @@ impl Store {
         Ok(())
     }
 
+    /// Rolling average duration (in seconds) of the last 5 successful runs of `job_id`.
+    pub fn avg_job_duration_secs(&self, repo: &str, workflow: &str, job_id: &str) -> Result<Option<u64>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT (j.finished_at - j.started_at) AS dur
+             FROM jobs j
+             JOIN runs r ON r.id = j.run
+             WHERE r.repo = ?1 AND r.workflow = ?2 AND j.job_id = ?3
+               AND j.state = 'success' AND j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+               AND j.finished_at >= j.started_at
+             ORDER BY j.id DESC
+             LIMIT 5",
+        )?;
+        let durs: Vec<i64> = stmt.query_map(params![repo, workflow, job_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if durs.is_empty() {
+            return Ok(None);
+        }
+        let sum: u64 = durs.iter().map(|&d| d.max(0) as u64).sum();
+        Ok(Some(sum / durs.len() as u64))
+    }
+
     /// Finished runs older than `before` (Unix seconds), oldest first.
     pub fn finished_before(&self, before: i64) -> Result<Vec<i64>> {
         let db = self.db.lock().unwrap();
@@ -709,5 +730,29 @@ mod tests {
         assert!(s.job(ids[0]).unwrap().frozen_snapshot_path.is_none());
         assert_eq!(s.frozen_snapshots_oldest_first().unwrap().len(), 1);
         let _ = run;
+    }
+
+    #[test]
+    fn avg_job_duration_secs_computes_recent_mean() {
+        let s = Store::in_memory().unwrap();
+        assert_eq!(s.avg_job_duration_secs("app", "ci.yml", "build").unwrap(), None);
+        let r1 = s.create_run(&new("ci.yml", "push", None, None), &[job("build", &[])]).unwrap();
+        let j1 = s.queued_jobs().unwrap()[0].id;
+        s.start_job(j1, "c1").unwrap();
+        s.finish_job(j1, RunState::Success, None).unwrap();
+        {
+            let db = s.db.lock().unwrap();
+            db.execute("UPDATE jobs SET started_at = 100, finished_at = 120 WHERE id = ?1", params![j1]).unwrap();
+        }
+        let r2 = s.create_run(&new("ci.yml", "push", None, None), &[job("build", &[])]).unwrap();
+        let j2 = s.queued_jobs().unwrap()[0].id;
+        s.start_job(j2, "c2").unwrap();
+        s.finish_job(j2, RunState::Success, None).unwrap();
+        {
+            let db = s.db.lock().unwrap();
+            db.execute("UPDATE jobs SET started_at = 200, finished_at = 240 WHERE id = ?1", params![j2]).unwrap();
+        }
+        assert_eq!(s.avg_job_duration_secs("app", "ci.yml", "build").unwrap(), Some(30));
+        let _ = (r1, r2);
     }
 }
