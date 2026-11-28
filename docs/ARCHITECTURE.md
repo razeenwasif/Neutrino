@@ -211,38 +211,18 @@ Supported: `on`, `env`, `jobs.*.needs`, `if`, `strategy.matrix`, `services`,
 `matrix`, `needs`, and `neutrino` (ref, sha, event). Not supported: `uses:`.
 Checkout, cache and artifacts are built into the engine instead.
 
-### Scheduler and sharing the server with Nexus
+### Scheduler, caching, and multi-Mac bursting
 
-Events become runs; a run is a graph of jobs. Jobs wait in a queue ordered
-manual, pull request, push, schedule.
-
-The build server has 12 threads and 16 GB, and Nexus already places CPU jobs and
-llama.cpp models there. Nexus places by reservation, not by measured use, so
-it cannot see a CI VM's memory. Two schedulers on one small machine is the
-main operational risk of this design.
-
-- **Version 1**: CI gets a fixed budget on the server (a setting; start around 4
-  threads and 6 GB), and before admitting a job the scheduler asks the Nexus
-  coordinator what is running on the server and waits while it is busy.
-- **Proper fix**: a reservation endpoint in the Nexus coordinator, so Neutrino
-  holds memory the same way a Nexus job does. A small change to Nexus.
+Events become runs; a run is a graph of jobs filtered early by per-job `paths:` / `paths-ignore:`. When opt-in memoization is enabled (`memoize: true` or repo `SetCiSettings`) for secret-free jobs without `environment:` or `artifacts:`, the scheduler checks `input_digest` against verified Wave 5A Ed25519 provenance records and finishes matching jobs in 0 ms. Runnable jobs are ordered by Longest Processing Time (LPT, using rolling 5-run duration averages) within each run with a 30 s starvation-guarded backfill queue within an auto-sized host budget (cores − 2, half host RAM). When local Graviton slots are full and `--graviton-workers auto|host1,host2` is configured, stateless jobs overflow to the least-loaded healthy paired Mac over pinned-SHA-256 TLS (`pool.rs`, tracked as `<host>:<id>`).
 
 ### A job on the Graviton executor
 
-1. **Checkout** the commit from the bare repo into
-   `runs/<run>/<job>/workspace`. Both are on the server, so nothing is uploaded.
-2. **Run** the container with an idle command, the workspace shared at
-   `/workspace`, cache volumes attached, and only non-secret env:
-   `Run(RunSpec { name: "ntr-<run>-<job>-<attempt>", command: ["sleep","infinity"], volumes, cpus, memory_mib })`.
-3. **Steps**: one `Exec` per step. `ExecOutput` chunks pass through the secret
-   masker, are appended to the job's log file, and fan out to subscribers.
-   `ExecExited` sets the step's result.
-4. **Collect** artifacts from the workspace; it is on the server's disk, so no copy
-   out of the VM is needed.
-5. **Teardown** always runs: `Stop`, `Remove`, delete the workspace.
+1. **Checkout & Startup** clone the commit via a singleflight `(repo, sha)` APFS `clonefile(2)` checkout cache (`checkout_cache.rs`) into `runs/<run>/<job>/workspace` while restoring workspace caches, booting service containers (exponential backoff `25 ms..250 ms`), and starting/restoring the VM container in parallel.
+2. **Cache Disks, Warm Templates & Build Cache**: By default (`cache-disk: auto`), Graviton jobs attach a sparse 64 GiB `/dev/vdc` ext4 disk at `/cache` (isolated per branch vs PR, seeded cleanly from Shadow CI's `shadow.img` on cold runs) plus an authenticated host HTTP/1.1 `sccache`/CAS proxy (`build_cache.rs` on `192.168.64.1` for VMs / `127.0.0.1` for host & Shadow; read-only bearer tokens for PRs). `warm-cache:` jobs save and restore `.vzsave` RAM-snapshot VMs swapping `/workspace`.
+3. **Steps**: one persistent `ExecSession` runs consecutive steps over a reused socket. `ExecOutput` chunks pass through the secret masker and flush to `runs/<run>/<job>.log` with 1 s coalesced DB offsets.
+4. **Collect & Detached Teardown**: Artifacts (downloaded via `download_artifact` on remote workers) and caches save on exit; containers stop, scratch renames in O(1) to `teardown/`, the scheduler budget releases at once, and container removal + tree cleanup + fast gzip log compression run asynchronously under a bounded semaphore.
 
-Service containers start before step 1's container and are reached by the IP
-address Graviton reports, exported to the job as `<NAME>_HOST`.
+Service containers start before step 1's container and are reached by the IP address Graviton reports, exported to the job as `<NAME>_HOST`. Remote Nexus jobs share a singleflight `(repo, sha)` base `.tar` cache (`nexus.rs`) before per-job `.neutrino-run/` packaging.
 
 ### Timeouts and cleanup
 

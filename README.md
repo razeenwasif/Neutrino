@@ -222,11 +222,19 @@ jobs:
 ```
 
 Supported: `on` (push with branch, tag and `paths`/`paths-ignore` filters,
-pull_request with branch and path filters, workflow_dispatch, schedule), `env` at every level, `needs`, `if` with
+pull_request with branch and path filters, workflow_dispatch, schedule), per-job
+`paths`/`paths-ignore`, `env` at every level, `needs`, `if` with
 `success() failure() always() cancelled()`, `strategy.matrix` with include and
 exclude, `timeout-minutes` and `idle-timeout-minutes`, `continue-on-error`,
 `working-directory`, `environment`, `concurrency` (workflow and job, with
-`cancel-in-progress`), `cache`, `artifacts`, `services`, and `${{ }}` with the
+`cancel-in-progress`), `cache`, `artifacts`, `services`, `warm-cache`/`setup:`
+(secret-free `.vzsave` warm VM templates), `cache-disk: auto|true|false`
+(default `auto` for Graviton jobs, attaching an isolated APFS-cloned `/dev/vdc`
+ext4 disk at `/cache` with auto-injected `CARGO_TARGET_DIR`, `CARGO_HOME`,
+`NPM_CONFIG_CACHE`, `PNPM_STORE_DIR`, `GOCACHE`, `GOMODCACHE`, `PIP_CACHE_DIR`,
+and `UV_CACHE_DIR`), `memoize: true|false` (opt-in default `false`, also
+configurable per repo via `GetCiSettings`/`SetCiSettings` for 0 ms
+content-addressed Wave 5A Ed25519 provenance reuse), and `${{ }}` with the
 `neutrino`, `env`, `matrix`, `needs`, `vars` and `secrets` contexts and
 `hashFiles()`. `uses:` is refused; `outputs` is read and warned about.
 
@@ -249,27 +257,35 @@ jobs:
         env: { TOKEN: "${{ secrets.DEPLOY_TOKEN }}" }
 ```
 
-Each job checks its commit out into `~/.neutrino/runs/<run>/<job>/workspace`,
-starts a container named `ntr-…` through Graviton with the workspace at
-`/workspace`, and runs each step there with `sh -e`. Output goes to
-`runs/<run>/<job>.log`, and the database keeps where each step's part starts
-and ends. Afterwards the container is stopped and removed and the workspace
-deleted, whatever happened. A step past its timeout, or a cancelled run, stops
-the container. A reaper removes `ntr-` containers and workspaces no job owns,
-at start and every minute; jobs that were running when neutrinod stopped are
-tried once more.
+Each job checks its commit out into `~/.neutrino/runs/<run>/<job>/workspace`
+using a singleflight base-clone cache and `clonefile(2)` CoW copies, starts a
+container named `ntr-…` through Graviton with the workspace at `/workspace`
+(or restores a matching `.vzsave` warm snapshot when configured), and runs
+each step over a persistent exec session with `sh -e`. Output streams with
+coalesced database flushes to `runs/<run>/<job>.log` (gzip-compressed on exit),
+and the database keeps where each step's part starts and ends. Afterwards the
+container slot is released immediately while teardown and workspace deletion
+finish asynchronously in the background. A step past its timeout, or a cancelled
+run, stops the container. A reaper removes `ntr-` containers and workspaces no
+job owns, at start and every minute; jobs that were running when neutrinod
+stopped are tried once more.
 
-Caches are folders inside the workspace, saved after a passing job and copied
-back before the next one with APFS clones, so restoring costs nothing; the
-least recently used go past `--ci-cache 10G`. Artifacts are copied out after
-the job and kept with its logs for `--retention-days 30`. Schedules are cron
-lines in UTC, run on each repo's default branch. Services start before the
-job's container, through Graviton, and the job reaches each at `<NAME>_HOST`.
+Caches include both workspace folders (saved after a passing job and restored
+with APFS clones up to `--ci-cache 10G`), persistent per-repo/language
+`/dev/vdc` cache disks (`cache-disk: auto` by default, isolated between
+protected branches and pull requests), and Neutrino's built-in HTTP/1.1
+`sccache`/CAS build-cache proxy. Eligible single-job Shadow CI runs automatically
+warm the shared cache disk and `shadow.img` seed on success. Artifacts are
+copied out after the job and kept with its logs for `--retention-days 30`.
+Schedules are cron lines in UTC, run on each repo's default branch. Services
+start before the job's container, through Graviton, and the job reaches each at
+`<NAME>_HOST`.
 
-CI gets a fixed budget on the server (`--ci-cpus 4 --ci-memory 6G` by default);
-jobs start in order while there's room, and one that asks for more than the
-whole budget fails at once. Graviton is found at its usual socket, or
-`--graviton-socket`.
+CI automatically scales its host budget from available CPU/RAM (or uses
+`--ci-cpus` / `--ci-memory` when set) and schedules ready jobs with LPT ordering
+and 30s backfill, optionally bursting across remote Macs via
+`--graviton-workers`; a job that asks for more than the whole budget fails at
+once. Graviton is found at its usual socket, or `--graviton-socket`.
 
 ```bash
 ntr -r myapp runs                    # newest first; --pr N for one pull request's
@@ -480,7 +496,6 @@ checked.
 
 - Paging deep into a long history re-walks from the top: page 200 of git.git
   (skip 20,000) takes 230 ms. Keeping the walk between pages would fix it.
-- No syntax highlighting in diffs yet (tree-sitter is planned).
 - Merge commits list their changes against the first parent only.
 - The diff cache is in memory and capped at 512 diffs; it isn't kept on disk.
 - The watcher skips common build folders (`target`, `node_modules`, `.build`,
@@ -498,16 +513,15 @@ checked.
   slow over a poor link. Notes don't follow a file across a rename. Comparing
   lists at most 250 commits. Mergeability is worked out on every read rather
   than cached.
-- CI: Graviton guests are arm64 Linux, so x86-only images won't run. A job's
-  container keeps its root filesystem in RAM (a Graviton limit), so big images
-  need memory to match. After a timeout or a cancel the container is gone, so
-  `if: always()` steps after it don't run. Caches and artifacts are paths
-  inside the workspace. Host jobs aren't recovered after a restart of
-  neutrinod (their processes keep going; the job is marked lost). A Nexus job's
-  steps can use `if:` conditions with the status functions, which the driver
-  applies; other conditions are worked out when the job is sent. Nexus jobs
-  get no caches or services. Secrets can't be
-  revealed in the app (Touch ID-gated reveal is still to come). Schedules
+- CI: Graviton guests are arm64 Linux (`linux/amd64` images require Rosetta in
+  Graviton), and `/dev/vdc` ext4 cache disks are mounted at `/cache` when
+  enabled. After a timeout or a cancel the container is gone, so `if: always()`
+  steps after it don't run. Caches and artifacts are paths inside the workspace.
+  Host jobs aren't recovered after a restart of neutrinod (their processes keep
+  going; the job is marked lost). A Nexus job's steps can use `if:` conditions
+  with the status functions, which the driver applies; other conditions are
+  worked out when the job is sent. Nexus jobs get no caches or services. Touch ID
+  break-glass secret reveal is CLI/API-backed (`ntr secret reveal`); schedules
   don't catch up on minutes the server was down.
 - Status reads the index but doesn't write back refreshed stat data, so after
   a large checkout the first status re-hashes files that git would have

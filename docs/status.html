@@ -1046,7 +1046,11 @@
     { key: "branch-stacks-warm-ci-ntr", phase: "m12", title: "Branch-bound Stateful Stacks & Warm-to-Commit CI scheduling", who: "Antigravity", size: "M", refs: ["crates/neutrinod/src/{watch.rs,ci}", "apps/Mac"],
       why: "Synchronize git branch switches with Graviton service state and eliminate repetitive dependency/DB warmups in CI.",
       covers: ["neutrinod branch-switch notification hook triggering Graviton StackHibernate / StackThaw so switching to PR branches brings warm DBs/services along", "Lockfile + services hash key in neutrino-ci planner selecting warm .vzsave runner templates in Graviton", "Per-run cold vs warm startup timing breakdown in RunsScreen"],
-      done: "switching branches swaps both git working tree and running Compose stack state seamlessly, and repeated CI runs skip cold toolchain/DB setup." }
+      done: "switching branches swaps both git working tree and running Compose stack state seamlessly, and repeated CI runs skip cold toolchain/DB setup." },
+    { key: "ci-acceleration-a-to-k", phase: "m12", title: "CI Acceleration Phases 1–4 (Items A–K): Clonefile, /dev/vdc, .vzsave, Proxy, Memoization & Multi-Mac Pool", who: "Antigravity", size: "XL", refs: ["41e946c", "c7f70fc", "f6001b6", "6f82482", "crates/neutrinod/src/ci/"],
+      why: "Eliminate repeated git checkouts, VM teardown stalls, virtiofs build-cache overhead, and cold compiles across local, Shadow, Nexus, and multi-Mac CI workers.",
+      covers: ["Phase 1 (41e946c): singleflight clonefile(2) checkout cache, parallel job startup, O(1) detached teardown, LPT + 30s backfill scheduler + auto-sized budget, persistent exec sessions, fast gzip logs", "Phase 2 (c7f70fc): /dev/vdc ext4 cache disks (cache-disk: auto default with PR/trusted isolation + env defaults) and .vzsave warm template integration", "Phase 3 (f6001b6): built-in HTTP/1.1 sccache/CAS build-cache proxy (ro/rw scoped tokens) and Shadow CI clonefile + shadow.img cold-seed promotion", "Phase 4 (6f82482): per-job paths:/paths-ignore:, opt-in verified Ed25519 provenance memoization (GetCiSettings/SetCiSettings), Nexus singleflight base-tar cache, and pinned-TLS multi-Mac Graviton overflow pool (--graviton-workers)"],
+      done: "full workspace clippy + tests pass (vault.rs reduced 44.73s -> 4.40s) and all Phases 1–4 are committed and deployed." }
   ];
   var LABEL = { todo: "Not started", doing: "In progress", done: "Done", skipped: "Skipped" };
   var STORAGE_KEY = "neutrino-status-overrides-v1";
@@ -1356,6 +1360,11 @@
         "status": "done",
         "updated": "2026-11-27T14:50:00+11:00",
         "note": "Completed in Wave 4: added warm-cache / setup: (with strict secrets.* parse-time rejection and secret-free setup_cx) in neutrino-ci, BranchStacks / HibernateBranchStack / ThawBranchStack / DiscardBranchStack + Checkout auto-switch orchestration in neutrino-proto & neutrinod (stacks.rs, ci/runner.rs, ci/mod.rs), ntr branch-stack [ls|hibernate|thaw|discard], NeutrinoKit RPCs, and NeutrinoMac BranchesScreen Warm VM Stack badges & controls. Verified via cargo workspace tests (incl. warm_to_commit_template_hits_on_second_commit), clippy, NeutrinoKit Swift tests, Release/Debug Xcode builds, and check-leaks."
+    },
+    "ci-acceleration-a-to-k": {
+        "status": "done",
+        "updated": "2026-11-29T07:25:00+11:00",
+        "note": "Shipped Phases 1–4 (41e946c, c7f70fc, f6001b6, 6f82482): checkout_cache.rs clonefile singleflight, parallel startup, detached O(1) teardown, LPT+backfill scheduler, persistent exec session, /dev/vdc cache-disk auto/isolation + .vzsave warm templates, build_cache.rs HTTP/1.1 sccache/CAS proxy + Shadow clonefile/shadow.img promotion, per-job paths + opt-in verified Ed25519 provenance memoization, Nexus base-tar singleflight cache, and multi-Mac Graviton bursting pool (--graviton-workers). vault.rs runtime dropped 44.73s -> 4.40s; full workspace test suite passed."
     }
 };
   var state = {}, loaded = false, db = null, readOnly = false, writing = {};
