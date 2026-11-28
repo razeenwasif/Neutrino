@@ -322,6 +322,15 @@ jobs:
         wf_custom.jobs[0].warm_cache.as_ref().unwrap().paths,
         vec!["package-lock.json".to_string(), "pnpm-lock.yaml".to_string()]
     );
+    assert_eq!(wf_custom.jobs[0].cache_disk, crate::workflow::CacheDisk::Auto);
+
+    let cache_disk_off = Workflow::parse(
+        "ci.yml",
+        "on: push\njobs:\n  a:\n    image: rust:1.85\n    cache-disk: false\n    steps: [{ run: cargo test }]\n  b:\n    image: rust:1.85\n    cache-disk: true\n    steps: [{ run: cargo test }]\n",
+    )
+    .unwrap();
+    assert_eq!(cache_disk_off.jobs[0].cache_disk, crate::workflow::CacheDisk::Disabled);
+    assert_eq!(cache_disk_off.jobs[1].cache_disk, crate::workflow::CacheDisk::Enabled);
 
     let secret_in_run = r#"
 on: push

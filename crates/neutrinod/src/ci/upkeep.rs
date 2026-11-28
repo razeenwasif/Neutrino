@@ -109,6 +109,41 @@ impl Daemon {
                 }
             }
         }
+        let cache_disks_dir = self.state_dir.join("cache-disks");
+        if let Ok(repos) = std::fs::read_dir(&cache_disks_dir) {
+            let mut imgs: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+            for repo_dir in repos.flatten() {
+                if let Ok(files) = std::fs::read_dir(repo_dir.path()) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if p.extension().is_some_and(|e| e == "img")
+                            && let Ok(m) = f.metadata()
+                        {
+                            #[cfg(unix)]
+                            let bytes = {
+                                use std::os::unix::fs::MetadataExt;
+                                m.blocks().saturating_mul(512)
+                            };
+                            #[cfg(not(unix))]
+                            let bytes = m.len();
+                            imgs.push((p, m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), bytes));
+                        }
+                    }
+                }
+            }
+            let mut img_total: u64 = imgs.iter().map(|i| i.2).sum();
+            if img_total > cap {
+                imgs.sort_by_key(|i| i.1);
+                for (p, _, bytes) in imgs {
+                    if img_total <= cap {
+                        break;
+                    }
+                    if std::fs::remove_file(&p).is_ok() {
+                        img_total = img_total.saturating_sub(bytes);
+                    }
+                }
+            }
+        }
         self.compress_finished_logs();
         let _ = store.optimize();
         Ok(())

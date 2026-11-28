@@ -126,6 +126,16 @@ pub struct Job {
     pub warm_cache: Option<WarmCache>,
     /// Pre-warmed setup steps run before secrets are injected (`setup:`).
     pub setup: Vec<Step>,
+    /// Guest-local sparse ext4 build-cache disk (`/dev/vdc` -> `/cache`). Default: `Auto`.
+    pub cache_disk: CacheDisk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheDisk {
+    #[default]
+    Auto,
+    Enabled,
+    Disabled,
 }
 
 /// Default lockfiles and build manifests hashed into a warm-to-commit template key.
@@ -627,6 +637,18 @@ fn warm_cache(v: Option<&Yaml>, job: &str) -> Result<Option<WarmCache>, Error> {
     }
 }
 
+fn cache_disk(v: Option<&Yaml>, job: &str) -> Result<CacheDisk, Error> {
+    match v {
+        None | Some(Yaml::Null) => Ok(CacheDisk::Auto),
+        Some(Yaml::Bool(true)) => Ok(CacheDisk::Enabled),
+        Some(Yaml::Bool(false)) => Ok(CacheDisk::Disabled),
+        Some(Yaml::String(s)) if s.trim().eq_ignore_ascii_case("auto") => Ok(CacheDisk::Auto),
+        Some(Yaml::String(s)) if s.trim().eq_ignore_ascii_case("true") => Ok(CacheDisk::Enabled),
+        Some(Yaml::String(s)) if s.trim().eq_ignore_ascii_case("false") => Ok(CacheDisk::Disabled),
+        _ => Err(Error::new(format!("jobs.{job}.cache-disk: use auto, true, or false"))),
+    }
+}
+
 fn contains_secrets_ref(s: &str) -> bool {
     s.contains("secrets.")
 }
@@ -682,7 +704,7 @@ fn job(
         if ![
             "name", "runs-on", "image", "resources", "timeout-minutes", "idle-timeout-minutes", "needs", "if", "env", "strategy", "continue-on-error", "steps",
             "environment", "concurrency", "cache", "artifacts", "services", "nexus", "snapshot-on-fail", "timeout-snapshot", "snapshot-retention-days",
-            "warm-cache", "setup",
+            "warm-cache", "setup", "cache-disk",
         ]
         .contains(&k.as_str())
         {
@@ -767,6 +789,7 @@ fn job(
         snapshot_retention_days: retention_days(key(m, "snapshot-retention-days"), &format!("jobs.{id}.snapshot-retention-days"))?.or(default_snapshot_retention),
         warm_cache: warm_cache(key(m, "warm-cache"), id)?,
         setup: setup_steps(key(m, "setup"), id)?,
+        cache_disk: cache_disk(key(m, "cache-disk"), id)?,
     })
 }
 

@@ -49,6 +49,9 @@ pub struct JobBox {
     pub cpus: u32,
     pub memory_mib: u64,
     pub workspace: PathBuf,
+    pub cache_disk: Option<PathBuf>,
+    pub cache_mount: Option<String>,
+    pub saveable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +176,13 @@ impl Runner {
             Runner::Local(l) => l.start_from_warm_template(key, b),
         }
     }
+
+    pub async fn save_cache_disk(&self, container: &str, dest: &Path) -> Result<u64> {
+        match self {
+            Runner::Graviton(g) => g.save_cache_disk(container, dest).await,
+            Runner::Local(_) => Ok(0),
+        }
+    }
 }
 
 /// Persistent exec session bound to a single job so consecutive steps reuse
@@ -270,6 +280,12 @@ struct RunSpec<'a> {
     memory_mib: u64,
     ports: Vec<String>,
     volumes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_disk: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_mount: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    saveable: bool,
 }
 
 #[derive(Deserialize)]
@@ -344,6 +360,9 @@ impl Graviton {
             memory_mib: b.memory_mib,
             ports: vec![],
             volumes: vec![format!("{}:{WORKSPACE}", b.workspace.display())],
+            cache_disk: b.cache_disk.as_ref().map(|p| p.display().to_string()),
+            cache_mount: b.cache_mount.clone(),
+            saveable: b.saveable,
         };
         let v = self.call(json!({ "method": "run", "params": spec })).await?;
         let c: Container = serde_json::from_value(v["data"].clone()).context("reading the new container")?;
@@ -360,6 +379,9 @@ impl Graviton {
             memory_mib: b.memory_mib,
             ports: vec![],
             volumes: vec![],
+            cache_disk: None,
+            cache_mount: None,
+            saveable: false,
         };
         let v = self.call(json!({ "method": "run", "params": spec })).await?;
         let c: Container = serde_json::from_value(v["data"].clone()).context("reading the service container")?;
@@ -515,11 +537,26 @@ impl Graviton {
                     "cpus": b.cpus,
                     "memory_mib": b.memory_mib,
                     "env": ["CI=true"],
+                    "cache_disk": b.cache_disk.as_ref().map(|p| p.display().to_string()),
+                    "cache_mount": b.cache_mount,
                 }
             }))
             .await?;
         let c: Container = serde_json::from_value(v["data"].clone()).context("reading the warm container")?;
         Ok(c.id)
+    }
+
+    async fn save_cache_disk(&self, container: &str, dest: &Path) -> Result<u64> {
+        let v = self
+            .call(json!({
+                "method": "save_cache_disk",
+                "params": {
+                    "id": container,
+                    "dest": dest.display().to_string(),
+                }
+            }))
+            .await?;
+        Ok(v["data"]["size_bytes"].as_u64().unwrap_or(0))
     }
 }
 

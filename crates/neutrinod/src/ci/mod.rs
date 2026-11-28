@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::future::{join_all, try_join_all};
 use neutrino_ci::expr::{self, Status};
-use neutrino_ci::workflow::Service;
+use neutrino_ci::workflow::{CacheDisk, Service};
 use neutrino_ci::{Event, Executor, Step, Workflow};
 use neutrino_proto::{CiInfo, FrozenAttachment, LogChunk, ProvenanceKind, Run, RunState, WorkflowFile};
 use neutrino_store::{NewJob, NewRun, now};
@@ -1104,7 +1104,21 @@ impl Daemon {
         } else {
             log.note(&format!("starting {image} with {} CPUs and {} MiB on {}", def.cpus, def.memory_mib, runner.name())).await?;
         }
-        let spec = runner::JobBox { name: name.clone(), image: image.clone(), cpus: def.cpus, memory_mib: def.memory_mib, workspace: workspace.clone() };
+        let cache_disk_cfg = if def.runs_on == Executor::Graviton && def.cache_disk != CacheDisk::Disabled {
+            Some(cache_disk_paths(&self.state_dir, &run.repo, &q.job_id, run.pull))
+        } else {
+            None
+        };
+        let spec = runner::JobBox {
+            name: name.clone(),
+            image: image.clone(),
+            cpus: def.cpus,
+            memory_mib: def.memory_mib,
+            workspace: workspace.clone(),
+            cache_disk: cache_disk_cfg.as_ref().map(|(src, _)| src.clone()),
+            cache_mount: cache_disk_cfg.as_ref().map(|_| "/cache".to_string()),
+            saveable: warm_key.is_some(),
+        };
 
         let restore_all_caches = || async {
             let mut results = Vec::with_capacity(pending_restores.len());
@@ -1240,6 +1254,9 @@ impl Daemon {
             let value = expr::interpolate(v, &cx.clone().with("env", env_list(&env_cx))).unwrap_or_else(|_| v.clone());
             env_cx.insert(k.clone(), json!(value));
         }
+        if cache_disk_cfg.is_some() {
+            inject_default_cache_env(&mut env_cx);
+        }
         for (k, v) in &env_cx {
             env.push((k.clone(), expr::to_text(v)));
         }
@@ -1279,6 +1296,9 @@ impl Daemon {
                     let value = expr::interpolate(v, &base_cx.clone().with("env", env_list(&base_env_cx))).unwrap_or_else(|_| v.clone());
                     base_env_cx.insert(k.clone(), json!(value));
                 }
+            }
+            if cache_disk_cfg.is_some() {
+                inject_default_cache_env(&mut base_env_cx);
             }
             for (k, v) in &base_env_cx {
                 setup_env.push((k.clone(), expr::to_text(v)));
@@ -1542,6 +1562,17 @@ impl Daemon {
                         log.note(&format!("saved cache {key} ({} KB)", size.div_ceil(1024))).await?;
                     }
                     Err(e) => log.note(&format!("couldn't save cache {key}: {e:#}")).await?,
+                }
+            }
+            if let Some((_, ref save_dest)) = cache_disk_cfg {
+                match runner.save_cache_disk(&container, save_dest).await {
+                    Ok(size) if size > 0 => {
+                        log.note(&format!("saved /cache ext4 disk ({} KB)", size.div_ceil(1024))).await?;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log.note(&format!("couldn't save /cache ext4 disk: {e:#}")).await?;
+                    }
                 }
             }
         }
@@ -1816,6 +1847,42 @@ impl Log {
     }
 }
 
+/// Compute `(source_cache_disk, save_dest_cache_disk)` for `/dev/vdc` ext4 cache disks.
+/// Trusted pushes read/write `trusted-<job>.img`; pull requests read from `pr-<num>-<job>.img`
+/// (seeding from `trusted-<job>.img` if present) and write only to `pr-<num>-<job>.img`.
+pub(crate) fn cache_disk_paths(state_dir: &Path, repo: &str, job_id: &str, pull: Option<u32>) -> (PathBuf, PathBuf) {
+    let clean = |s: &str| -> String {
+        let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        let trimmed = out.trim_matches('-');
+        if trimmed.is_empty() { "default".into() } else { trimmed.to_string() }
+    };
+    let dir = state_dir.join("cache-disks").join(clean(repo));
+    let job_slug = clean(job_id);
+    let trusted = dir.join(format!("trusted-{job_slug}.img"));
+    if let Some(pr) = pull {
+        let pr_img = dir.join(format!("pr-{pr}-{job_slug}.img"));
+        let src = if pr_img.is_file() || !trusted.is_file() { pr_img.clone() } else { trusted };
+        (src, pr_img)
+    } else {
+        (trusted.clone(), trusted)
+    }
+}
+
+fn inject_default_cache_env(env_cx: &mut Map<String, Value>) {
+    for (k, v) in [
+        ("CARGO_TARGET_DIR", "/cache/cargo-target"),
+        ("CARGO_HOME", "/cache/cargo"),
+        ("NPM_CONFIG_CACHE", "/cache/npm"),
+        ("PNPM_STORE_DIR", "/cache/pnpm"),
+        ("GOCACHE", "/cache/go-build"),
+        ("GOMODCACHE", "/cache/go-mod"),
+        ("PIP_CACHE_DIR", "/cache/pip"),
+        ("UV_CACHE_DIR", "/cache/uv"),
+    ] {
+        env_cx.entry(k).or_insert_with(|| json!(v));
+    }
+}
+
 async fn append_note(path: &Path, text: &str) {
     if let Ok(mut log) = Log::open(path).await {
         let _ = log.note(text).await;
@@ -1841,5 +1908,32 @@ mod tests {
         blocked.insert(11i64, now - Duration::from_secs(1));
         assert!(now.saturating_duration_since(blocked[&10]) >= BACKFILL_STARVE_TIMEOUT);
         assert!(now.saturating_duration_since(blocked[&11]) < BACKFILL_STARVE_TIMEOUT);
+    }
+
+    #[test]
+    fn cache_disk_paths_and_env_defaults_isolate_prs_and_respect_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t_src, t_dst) = cache_disk_paths(tmp.path(), "app", "rust-build", None);
+        assert_eq!(t_src, t_dst);
+        assert!(t_dst.ends_with("cache-disks/app/trusted-rust-build.img"));
+
+        // Without trusted img present, PR points at its own pr-42 img.
+        let (p_src, p_dst) = cache_disk_paths(tmp.path(), "app", "rust-build", Some(42));
+        assert!(p_src.ends_with("pr-42-rust-build.img"));
+        assert!(p_dst.ends_with("pr-42-rust-build.img"));
+
+        // Once trusted img exists, PR seeds from trusted but saves back ONLY to pr-42.
+        std::fs::create_dir_all(t_dst.parent().unwrap()).unwrap();
+        std::fs::write(&t_dst, b"trusted").unwrap();
+        let (p_src2, p_dst2) = cache_disk_paths(tmp.path(), "app", "rust-build", Some(42));
+        assert_eq!(p_src2, t_dst);
+        assert_eq!(p_dst2, p_dst);
+
+        let mut env_cx = Map::new();
+        env_cx.insert("CARGO_TARGET_DIR".into(), json!("/custom/target"));
+        inject_default_cache_env(&mut env_cx);
+        assert_eq!(env_cx["CARGO_TARGET_DIR"], json!("/custom/target"));
+        assert_eq!(env_cx["CARGO_HOME"], json!("/cache/cargo"));
+        assert_eq!(env_cx["GOCACHE"], json!("/cache/go-build"));
     }
 }
