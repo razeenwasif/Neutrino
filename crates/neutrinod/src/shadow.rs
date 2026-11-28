@@ -208,19 +208,19 @@ fn copy_worktree_clean(src: &Path, dst: &Path) -> Result<()> {
         if ft.is_dir() {
             copy_worktree_clean(&from, &to)?;
         } else if ft.is_file() {
-            std::fs::copy(&from, &to)?;
+            crate::ci::workspace::clone(&from, &to)?;
         }
     }
     Ok(())
 }
 
-async fn run_command_in_workdir(root: &Path, cmd: &str) -> Result<(i32, String)> {
-    let out = tokio::process::Command::new("nice")
-        .args(["-n", "10", "/bin/sh", "-c", cmd])
-        .current_dir(root)
-        .output()
-        .await
-        .context("running shadow command")?;
+async fn run_command_in_workdir(root: &Path, cmd: &str, extra_env: &[(String, String)]) -> Result<(i32, String)> {
+    let mut command = tokio::process::Command::new("nice");
+    command.args(["-n", "10", "/bin/sh", "-c", cmd]).current_dir(root);
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    let out = command.output().await.context("running shadow command")?;
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&out.stderr));
     if combined.len() > MAX_LOG_BYTES {
@@ -229,7 +229,14 @@ async fn run_command_in_workdir(root: &Path, cmd: &str) -> Result<(i32, String)>
     Ok((out.status.code().unwrap_or(-1), combined.trim().to_string()))
 }
 
-async fn run_command_in_graviton(repo: &str, root: &Path, image: &str, cmd: &str) -> Result<(i32, String)> {
+async fn run_command_in_graviton(
+    repo: &str,
+    root: &Path,
+    image: &str,
+    cmd: &str,
+    cache_disk: &Path,
+    extra_env: &[(String, String)],
+) -> Result<(i32, String)> {
     let scratch = std::env::temp_dir().join(format!("neutrino-shadow-{repo}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let src = root.to_path_buf();
@@ -238,6 +245,10 @@ async fn run_command_in_graviton(repo: &str, root: &Path, image: &str, cmd: &str
 
     let client = Graviton { socket: graviton_socket() };
     let cname = format!("ntr-shadow-{repo}");
+    let mut container_env = vec!["CI=true".to_string(), "NEUTRINO_SHADOW=1".to_string()];
+    for (k, v) in extra_env {
+        container_env.push(format!("{k}={v}"));
+    }
     let run_res = async {
         let v = client
             .call(json!({
@@ -246,11 +257,13 @@ async fn run_command_in_graviton(repo: &str, root: &Path, image: &str, cmd: &str
                     "image": image,
                     "name": cname,
                     "command": ["sh", "-c", "while :; do sleep 300; done"],
-                    "env": ["CI=true", "NEUTRINO_SHADOW=1"],
+                    "env": container_env,
                     "cpus": 2,
                     "memory_mib": 2048,
                     "ports": [],
                     "volumes": [format!("{}:/workspace", scratch.display())],
+                    "cache_disk": cache_disk.to_string_lossy(),
+                    "cache_mount": "/cache",
                 }
             }))
             .await?;
@@ -279,6 +292,10 @@ async fn run_command_in_graviton(repo: &str, root: &Path, image: &str, cmd: &str
             }
         }
         let code = exec.await??;
+        if code == 0 {
+            let r2 = crate::ci::runner::Runner::Graviton(client.clone());
+            let _ = r2.save_cache_disk(&cid, cache_disk).await;
+        }
         let _ = client.call(json!({ "method": "stop", "params": { "id": cid } })).await;
         let _ = client.call(json!({ "method": "remove", "params": { "id": cid } })).await;
         Ok::<_, anyhow::Error>((code, String::from_utf8_lossy(&buf).trim().to_string()))
@@ -322,11 +339,28 @@ impl Daemon {
         self.watchers.notify(RepoEvent { repo: repo.to_string(), kind: "shadow".into() });
 
         let started = Instant::now();
+        let cache_addr = self.build_cache.ensure_started().await.ok();
+        let cache_token = cache_addr.map(|_| self.build_cache.mint_token(repo, true));
+        let is_graviton = use_graviton && image.is_some();
+        let mut env_map = serde_json::Map::new();
+        if let (Some(addr), Some(tok)) = (cache_addr, cache_token.as_deref()) {
+            let host_ip = if is_graviton { crate::ci::build_cache::GRAVITON_HOST_GATEWAY } else { "127.0.0.1" };
+            crate::ci::build_cache::inject_build_cache_env(&mut env_map, host_ip, addr.port(), repo, tok);
+        }
+        if is_graviton {
+            crate::ci::inject_default_cache_env(&mut env_map);
+        }
+        let extra_env: Vec<(String, String)> =
+            env_map.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect();
         let res = if use_graviton && let Some(ref img) = image {
-            run_command_in_graviton(repo, &root, img, &cmd).await
+            let cache_disk = crate::ci::shadow_cache_disk_path(&self.state_dir, repo);
+            run_command_in_graviton(repo, &root, img, &cmd, &cache_disk, &extra_env).await
         } else {
-            run_command_in_workdir(&root, &cmd).await
+            run_command_in_workdir(&root, &cmd, &extra_env).await
         };
+        if let Some(tok) = cache_token.as_deref() {
+            self.build_cache.revoke_token(tok);
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
         let out = match res {
             Ok((code, log)) => {
@@ -383,18 +417,37 @@ mod tests {
         let daemon = Daemon::new(&dir.path().join("state")).unwrap();
         let repo = daemon.registry.add(wc.to_str().unwrap()).unwrap();
 
-        let cfg = daemon.configure_shadow(&repo.id, true, Some("echo shadow-ok".into()), Some(false), None).unwrap();
+        let cfg = daemon.configure_shadow(&repo.id, true, Some("echo shadow-ok \"$NEUTRINO_BUILD_CACHE_URL\"".into()), Some(false), None).unwrap();
         assert!(cfg.enabled && cfg.state == ShadowState::Idle);
 
         let passed = daemon.run_shadow_now(&repo.id).await.unwrap();
         assert_eq!(passed.state, ShadowState::Passed);
         assert_eq!(passed.exit_code, Some(0));
         assert!(passed.log_tail.contains("shadow-ok"));
+        assert!(passed.log_tail.contains("http://127.0.0.1:"), "expected build cache URL in shadow log: {}", passed.log_tail);
 
         daemon.configure_shadow(&repo.id, true, Some("echo shadow-boom >&2; exit 3".into()), Some(false), None).unwrap();
         let failed = daemon.run_shadow_now(&repo.id).await.unwrap();
         assert_eq!(failed.state, ShadowState::Failed);
         assert_eq!(failed.exit_code, Some(3));
         assert!(failed.log_tail.contains("shadow-boom"));
+    }
+
+    #[test]
+    fn copy_worktree_clean_clones_sources_and_skips_build_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::create_dir_all(src.join("target")).unwrap();
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(src.join("target/artifact"), "heavy").unwrap();
+        std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        copy_worktree_clean(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("src/main.rs")).unwrap(), "fn main() {}\n");
+        assert!(!dst.join("target").exists());
+        assert!(!dst.join(".git").exists());
     }
 }

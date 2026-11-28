@@ -129,6 +129,7 @@ async fn run(args: Args, socket: PathBuf) -> Result<()> {
             minute: std::time::Duration::from_secs(60),
             cache_mib: neutrino_ci::workflow::parse_memory(&args.ci_cache)
                 .ok_or_else(|| anyhow::anyhow!("--ci-cache {:?} should look like 512M or 10G", args.ci_cache))?,
+            build_cache_mib: neutrinod::ci::CiOptions::default().build_cache_mib,
             retention_days: args.retention_days.max(1),
             snapshot_retention_days: args.ci_snapshot_retention.clamp(1, 90),
             snapshot_quota_mib: neutrino_ci::workflow::parse_memory(&args.ci_snapshot_quota)

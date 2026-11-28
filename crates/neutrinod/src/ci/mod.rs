@@ -8,12 +8,13 @@
 //! goes to `runs/<run>/<job>.log`; the database keeps where each step's part
 //! starts and ends.
 
+pub(crate) mod build_cache;
 mod checkout_cache;
 pub mod nexus;
 pub mod runner;
 mod upkeep;
 mod vault;
-mod workspace;
+pub(crate) mod workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ pub struct CiOptions {
     pub minute: Duration,
     /// Caches kept, at most, in MiB; the least recently used go first.
     pub cache_mib: u64,
+    /// HTTP build-cache (`sccache` / CAS) disk quota in MiB.
+    pub build_cache_mib: u64,
     /// Logs and artifacts of finished runs are kept this many days.
     pub retention_days: u32,
     /// Where nightly database snapshots go (`<state>/backups` when unset).
@@ -104,6 +107,7 @@ impl Default for CiOptions {
             memory_mib,
             minute: Duration::from_secs(60),
             cache_mib: 10 * 1024,
+            build_cache_mib: 10 * 1024,
             retention_days: 30,
             backup_dir: None,
             backups_kept: 14,
@@ -547,6 +551,9 @@ impl Daemon {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            if let Err(e) = this.build_cache.ensure_started().await {
+                eprintln!("build cache proxy failed to start: {e:#}");
+            }
             this.recover().await;
             this.reap().await;
             let mut last_reap = Instant::now();
@@ -1246,6 +1253,13 @@ impl Daemon {
             env.push(("NEUTRINO_PULL_REQUEST".into(), n.to_string()));
         }
         env.extend(service_env.iter().cloned());
+        let build_cache_addr = self.build_cache.ensure_started().await.ok();
+        let build_cache_token = build_cache_addr.map(|_| self.build_cache.mint_token(&run.repo, run.pull.is_none()));
+        let build_cache_host = if matches!(runner, Runner::Graviton(_)) {
+            build_cache::GRAVITON_HOST_GATEWAY
+        } else {
+            "127.0.0.1"
+        };
         let mut env_cx = Map::new();
         for (k, v) in cx.values.get("env").and_then(|v| v.as_object()).cloned().unwrap_or_default() {
             env_cx.insert(k, v);
@@ -1256,6 +1270,9 @@ impl Daemon {
         }
         if cache_disk_cfg.is_some() {
             inject_default_cache_env(&mut env_cx);
+        }
+        if let (Some(addr), Some(tok)) = (build_cache_addr, build_cache_token.as_deref()) {
+            build_cache::inject_build_cache_env(&mut env_cx, build_cache_host, addr.port(), &run.repo, tok);
         }
         for (k, v) in &env_cx {
             env.push((k.clone(), expr::to_text(v)));
@@ -1606,6 +1623,9 @@ impl Daemon {
         if let Some(ref env_name) = q.environment {
             let _ = store.purge_jit_secrets_for(&run.repo, env_name);
         }
+        if let Some(tok) = build_cache_token.as_deref() {
+            self.build_cache.revoke_token(tok);
+        }
 
         // Stop containers in parallel, move scratch outside `runs/<run>/` in O(1),
         // release the CI budget + unblock dependent jobs immediately, and offload
@@ -1847,28 +1867,45 @@ impl Log {
     }
 }
 
+fn clean_cache_slug(s: &str) -> String {
+    let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() { "default".into() } else { trimmed.to_string() }
+}
+
+/// Path to the persistent `/dev/vdc` ext4 cache disk populated by Shadow CI runs.
+pub(crate) fn shadow_cache_disk_path(state_dir: &Path, repo: &str) -> PathBuf {
+    state_dir.join("cache-disks").join(clean_cache_slug(repo)).join("shadow.img")
+}
+
 /// Compute `(source_cache_disk, save_dest_cache_disk)` for `/dev/vdc` ext4 cache disks.
 /// Trusted pushes read/write `trusted-<job>.img`; pull requests read from `pr-<num>-<job>.img`
 /// (seeding from `trusted-<job>.img` if present) and write only to `pr-<num>-<job>.img`.
+/// If neither exists yet, cold CI jobs seed from Shadow CI's `shadow.img` without writing back to it.
 pub(crate) fn cache_disk_paths(state_dir: &Path, repo: &str, job_id: &str, pull: Option<u32>) -> (PathBuf, PathBuf) {
-    let clean = |s: &str| -> String {
-        let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-        let trimmed = out.trim_matches('-');
-        if trimmed.is_empty() { "default".into() } else { trimmed.to_string() }
-    };
-    let dir = state_dir.join("cache-disks").join(clean(repo));
-    let job_slug = clean(job_id);
+    let dir = state_dir.join("cache-disks").join(clean_cache_slug(repo));
+    let job_slug = clean_cache_slug(job_id);
     let trusted = dir.join(format!("trusted-{job_slug}.img"));
+    let shadow = dir.join("shadow.img");
     if let Some(pr) = pull {
         let pr_img = dir.join(format!("pr-{pr}-{job_slug}.img"));
-        let src = if pr_img.is_file() || !trusted.is_file() { pr_img.clone() } else { trusted };
+        let src = if pr_img.is_file() {
+            pr_img.clone()
+        } else if trusted.is_file() {
+            trusted
+        } else if shadow.is_file() {
+            shadow
+        } else {
+            pr_img.clone()
+        };
         (src, pr_img)
     } else {
-        (trusted.clone(), trusted)
+        let src = if !trusted.is_file() && shadow.is_file() { shadow } else { trusted.clone() };
+        (src, trusted)
     }
 }
 
-fn inject_default_cache_env(env_cx: &mut Map<String, Value>) {
+pub(crate) fn inject_default_cache_env(env_cx: &mut Map<String, Value>) {
     for (k, v) in [
         ("CARGO_TARGET_DIR", "/cache/cargo-target"),
         ("CARGO_HOME", "/cache/cargo"),
@@ -1917,13 +1954,23 @@ mod tests {
         assert_eq!(t_src, t_dst);
         assert!(t_dst.ends_with("cache-disks/app/trusted-rust-build.img"));
 
-        // Without trusted img present, PR points at its own pr-42 img.
+        // Without trusted or shadow img present, PR points at its own pr-42 img.
         let (p_src, p_dst) = cache_disk_paths(tmp.path(), "app", "rust-build", Some(42));
         assert!(p_src.ends_with("pr-42-rust-build.img"));
         assert!(p_dst.ends_with("pr-42-rust-build.img"));
 
-        // Once trusted img exists, PR seeds from trusted but saves back ONLY to pr-42.
-        std::fs::create_dir_all(t_dst.parent().unwrap()).unwrap();
+        // When shadow.img exists and neither trusted nor pr exists, cold CI jobs seed from shadow.img.
+        let shadow_img = shadow_cache_disk_path(tmp.path(), "app");
+        std::fs::create_dir_all(shadow_img.parent().unwrap()).unwrap();
+        std::fs::write(&shadow_img, b"shadow").unwrap();
+        let (s_pr_src, s_pr_dst) = cache_disk_paths(tmp.path(), "app", "rust-build", Some(42));
+        assert_eq!(s_pr_src, shadow_img);
+        assert_eq!(s_pr_dst, p_dst);
+        let (s_tr_src, s_tr_dst) = cache_disk_paths(tmp.path(), "app", "rust-build", None);
+        assert_eq!(s_tr_src, shadow_img);
+        assert_eq!(s_tr_dst, t_dst);
+
+        // Once trusted img exists, PR seeds from trusted (higher priority than shadow) and saves ONLY to pr-42.
         std::fs::write(&t_dst, b"trusted").unwrap();
         let (p_src2, p_dst2) = cache_disk_paths(tmp.path(), "app", "rust-build", Some(42));
         assert_eq!(p_src2, t_dst);

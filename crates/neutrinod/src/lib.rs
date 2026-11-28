@@ -227,6 +227,8 @@ pub struct Daemon {
     maintainer: Arc<maintenance::Maintainer>,
     /// Speculative Shadow CI runner per workstation repo.
     shadow: shadow::ShadowManager,
+    /// Shared HTTP/1.1 build-cache proxy (`sccache` / CAS / AC) for CI & Shadow runs.
+    build_cache: Arc<ci::build_cache::BuildCacheServer>,
     /// The socket hooks call back on; set by `serve`.
     socket: Mutex<Option<PathBuf>>,
     /// The TLS port actually bound (the option may be 0 for "any").
@@ -274,6 +276,7 @@ impl Daemon {
             mirrors: Arc::default(),
             maintainer: Arc::default(),
             shadow: shadow::ShadowManager::load(state_dir),
+            build_cache: ci::build_cache::BuildCacheServer::new(state_dir.join("build-cache")),
             store,
             ci,
             vault,

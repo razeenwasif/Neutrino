@@ -144,6 +144,10 @@ impl Daemon {
                 }
             }
         }
+        let _ = super::build_cache::prune_build_cache(
+            self.build_cache.dir(),
+            ci.options.build_cache_mib * 1024 * 1024,
+        );
         self.compress_finished_logs();
         let _ = store.optimize();
         Ok(())
