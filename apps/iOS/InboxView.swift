@@ -6,13 +6,47 @@ struct InboxView: View {
     @Environment(PhoneModel.self) private var model
     @State private var settings = false
 
+    private var hasItems: Bool {
+        !model.inbox.waiting.isEmpty || !model.inbox.ready.isEmpty || !model.inbox.open.isEmpty || !model.inbox.runs.isEmpty
+    }
+
     var body: some View {
         @Bindable var model = model
         NavigationStack {
             List {
                 if case let .offline(why) = model.status {
                     Section {
-                        Label(why, systemImage: "wifi.exclamationmark").font(.footnote).foregroundStyle(N.warn)
+                        Label(why, systemImage: "wifi.exclamationmark")
+                            .font(.footnote)
+                            .foregroundStyle(N.warn)
+                    }
+                }
+                if hasItems {
+                    Section {
+                        HStack(spacing: 8) {
+                            PhoneMetricTile(
+                                label: "Waiting",
+                                value: "\(model.inbox.waiting.count)",
+                                color: model.inbox.waiting.isEmpty ? N.muted : N.warn
+                            )
+                            PhoneMetricTile(
+                                label: "Ready",
+                                value: "\(model.inbox.ready.count)",
+                                color: model.inbox.ready.isEmpty ? N.muted : N.ok
+                            )
+                            PhoneMetricTile(
+                                label: "Open PRs",
+                                value: "\(model.inbox.open.count + model.inbox.ready.count)",
+                                color: N.sky
+                            )
+                            PhoneMetricTile(
+                                label: "Runs",
+                                value: "\(model.inbox.runs.count)",
+                                color: N.indigo
+                            )
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                        .listRowBackground(Color.clear)
                     }
                 }
                 if !model.inbox.waiting.isEmpty {
@@ -52,8 +86,12 @@ struct InboxView: View {
                         }
                     }
                 }
-                if model.status == .online, model.inbox.waiting.isEmpty, model.inbox.ready.isEmpty, model.inbox.open.isEmpty, model.inbox.runs.isEmpty {
-                    ContentUnavailableView("Nothing needs you", systemImage: "checkmark.circle", description: Text("Deploys waiting for approval, pull requests and runs show up here."))
+                if model.status == .online, !hasItems {
+                    ContentUnavailableView(
+                        "Nothing needs you",
+                        systemImage: "checkmark.circle",
+                        description: Text("Deploys waiting for approval, pull requests and runs show up here.")
+                    )
                 }
             }
             .navigationTitle("Inbox")
@@ -65,22 +103,12 @@ struct InboxView: View {
             }
             .navigationDestination(for: PullRef.self) { PhonePullView(ref: $0) }
             .navigationDestination(for: RunRef.self) { PhoneRunView(ref: $0) }
+            .navigationDestination(for: CommitRef.self) { PhoneCommitView(repo: $0.repo, sha: $0.sha) }
+            .navigationDestination(for: DirRef.self) { PhoneDirectoryView(repo: $0.repo, rev: $0.rev, path: $0.path) }
+            .navigationDestination(for: FileRef.self) { PhoneBlobView(repo: $0.repo, rev: $0.rev, path: $0.path) }
             .navigationDestination(item: $model.openRun) { PhoneRunView(ref: $0) }
             .navigationDestination(item: $model.openPull) { PhonePullView(ref: $0) }
             .sheet(isPresented: $settings) { PhoneSettings() }
-            .alert("Something went wrong", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(model.notice ?? "")
-            }
-            .overlay(alignment: .bottom) {
-                if let busy = model.busy {
-                    Label(busy + "…", systemImage: "hourglass").font(.footnote.weight(.medium))
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 12)
-                }
-            }
         }
     }
 }

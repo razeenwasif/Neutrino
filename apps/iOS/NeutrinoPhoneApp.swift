@@ -67,7 +67,7 @@ struct PhoneRoot: View {
             if model.link == nil {
                 PairView()
             } else {
-                InboxView()
+                PhoneTabShell()
             }
         }
         .task { await model.start() }
