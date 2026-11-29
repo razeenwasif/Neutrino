@@ -1050,7 +1050,11 @@
     { key: "ci-acceleration-a-to-k", phase: "m12", title: "CI Acceleration Phases 1–4 (Items A–K): Clonefile, /dev/vdc, .vzsave, Proxy, Memoization & Multi-Mac Pool", who: "Antigravity", size: "XL", refs: ["41e946c", "c7f70fc", "f6001b6", "6f82482", "crates/neutrinod/src/ci/"],
       why: "Eliminate repeated git checkouts, VM teardown stalls, virtiofs build-cache overhead, and cold compiles across local, Shadow, Nexus, and multi-Mac CI workers.",
       covers: ["Phase 1 (41e946c): singleflight clonefile(2) checkout cache, parallel job startup, O(1) detached teardown, LPT + 30s backfill scheduler + auto-sized budget, persistent exec sessions, fast gzip logs", "Phase 2 (c7f70fc): /dev/vdc ext4 cache disks (cache-disk: auto default with PR/trusted isolation + env defaults) and .vzsave warm template integration", "Phase 3 (f6001b6): built-in HTTP/1.1 sccache/CAS build-cache proxy (ro/rw scoped tokens) and Shadow CI clonefile + shadow.img cold-seed promotion", "Phase 4 (6f82482): per-job paths:/paths-ignore:, opt-in verified Ed25519 provenance memoization (GetCiSettings/SetCiSettings), Nexus singleflight base-tar cache, and pinned-TLS multi-Mac Graviton overflow pool (--graviton-workers)"],
-      done: "full workspace clippy + tests pass (vault.rs reduced 44.73s -> 4.40s) and all Phases 1–4 are committed and deployed." }
+      done: "full workspace clippy + tests pass (vault.rs reduced 44.73s -> 4.40s) and all Phases 1–4 are committed and deployed." },
+    { key: "ios-4tab-client", phase: "m12", title: "4-Tab iOS Companion App (Inbox, Repos, CI, Server)", who: "Antigravity", size: "L", refs: ["2e6f361", "apps/iOS/"],
+      why: "Upgrade NeutrinoIOS from an Inbox-only view into a complete mobile Git forge, CI, and Vault client.",
+      covers: ["4-tab PhoneTabShell (Inbox, Repos, CI, Server) using Stratus T3 design tokens", "Repos hub: search, pin/unpin, create/delete hosted repos, Code tree & syntax-highlighted blobs, Markdown preview, commits & Ed25519 provenance, Pulls with Verification Receipts / Review Tour / Version Interdiffs / Stacks / inline notes, Branches & Branch Rules", "CI tab with Graviton host telemetry, run filters, Workflow Dispatch, Rerun, Artifacts download & Share, and log controls; Server tab with Daemon/Vault management & Face ID Reveal"],
+      done: "NeutrinoKit tests (24 passed) and signed NeutrinoIOS build installed on iPhone (2e6f361)." }
   ];
   var LABEL = { todo: "Not started", doing: "In progress", done: "Done", skipped: "Skipped" };
   var STORAGE_KEY = "neutrino-status-overrides-v1";
@@ -1365,6 +1369,11 @@
         "status": "done",
         "updated": "2026-11-29T07:25:00+11:00",
         "note": "Shipped Phases 1–4 (41e946c, c7f70fc, f6001b6, 6f82482): checkout_cache.rs clonefile singleflight, parallel startup, detached O(1) teardown, LPT+backfill scheduler, persistent exec session, /dev/vdc cache-disk auto/isolation + .vzsave warm templates, build_cache.rs HTTP/1.1 sccache/CAS proxy + Shadow clonefile/shadow.img promotion, per-job paths + opt-in verified Ed25519 provenance memoization, Nexus base-tar singleflight cache, and multi-Mac Graviton bursting pool (--graviton-workers). vault.rs runtime dropped 44.73s -> 4.40s; full workspace test suite passed."
+    },
+    "ios-4tab-client": {
+        "status": "done",
+        "updated": "2026-11-29T09:00:00+11:00",
+        "note": "Shipped in 2e6f361: expanded NeutrinoIOS into 4-tab PhoneTabShell (Inbox, Repos, CI, Server) with hosted repo code/commit/PR/CI browsing, Verification Receipts, Review Tour, interdiffs, stacks, inline notes, artifact sharing, and Face ID secret reveal. Built and installed on iPhone."
     }
 };
   var state = {}, loaded = false, db = null, readOnly = false, writing = {};
