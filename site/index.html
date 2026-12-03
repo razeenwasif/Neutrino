@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Neutrino — your own forge, at home</title>
+<meta name="description" content="A self-hosted Git forge, semantic code reviewer and hardware-isolated CI/CD runner, built in Rust and native SwiftUI for macOS and iOS.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Neutrino — your own forge, at home">
+<meta property="og:description" content="Pull requests, semantic review, CI in a VM per job, encrypted secrets and Face ID deploy gates, on your own Macs.">
+<meta property="og:image" content="https://neutrino-forge.web.app/icon-1024.png">
+<meta property="og:url" content="https://neutrino-forge.web.app/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-1024.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav" id="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top" aria-label="Neutrino, back to top">
+      <svg viewBox="0 0 1024 1024" aria-hidden="true"><defs><radialGradient id="bH" cx="491" cy="341" r="230" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#B9A6F5" stop-opacity=".5"/><stop offset="1" stop-color="#B9A6F5" stop-opacity="0"/></radialGradient></defs><g transform="translate(40 50)"><path d="M222 802 L802 222" stroke="#5a4f7c" stroke-width="44" stroke-linecap="round" fill="none"/><path d="M362 662 C250 470 470 250 662 362" stroke="#8C7FB0" stroke-width="40" stroke-linecap="round" fill="none"/><circle cx="362" cy="662" r="52" fill="#000" stroke="#a99bd0" stroke-width="34"/><circle cx="662" cy="362" r="52" fill="#000" stroke="#a99bd0" stroke-width="34"/><circle cx="491" cy="341" r="230" fill="url(#bH)"/><circle cx="491" cy="341" r="70" fill="#E4DCFF"/></g></svg>
+      <span>Neutrino</span>
+    </a>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#engine">Engine</a>
+      <a href="#review">Review</a>
+      <a href="#ci">CI</a>
+      <a href="#trust">Vault</a>
+      <a href="#iphone">iPhone</a>
+      <a href="#compare">Compare</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn ghost sm" href="https://github.com/razeenwasif/Neutrino" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
+      <a class="btn sm" href="#start">Get started</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<!-- ============ HERO: the detector ============ -->
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <canvas id="det-gl" aria-hidden="true"></canvas>
+  <canvas id="det-hud" aria-hidden="true"></canvas>
+  <div class="hero-scrim" aria-hidden="true"></div>
+  <div class="wrap hero-in">
+    <div class="hero-copy">
+      <div class="hero-tags" data-avoid>
+        <a class="family" href="https://particles-razeenwasif.web.app/#neutrino" rel="noopener"><span class="fam-dot" aria-hidden="true"></span>Particles family <span aria-hidden="true">↗</span></a>
+        <span class="tag">Self-hosted · Rust · SwiftUI</span>
+      </div>
+      <h1 id="hero-title" class="hero-title" data-avoid>
+        <span class="hl"><span>Your own forge,</span></span>
+        <span class="hl glowline"><span>at home.</span></span>
+      </h1>
+      <p class="hero-lede" data-avoid>Neutrino replaces the hosted parts of GitHub you pay for — bare repositories, pull requests, semantic review, CI/CD, build caches, encrypted secrets and deploy gates — on your own Macs.</p>
+      <div class="hero-actions" data-avoid>
+        <a class="btn lg" href="#start">Run it on your Mac</a>
+        <a class="btn ghost lg" href="https://github.com/razeenwasif/Neutrino" rel="noopener">Read the source <span aria-hidden="true">↗</span></a>
+      </div>
+      <ul class="hero-meta" aria-label="Platforms">
+        <li>macOS 15+</li><li>iOS 18+</li><li><code>ntr</code>&nbsp;CLI</li><li>gitoxide + SQLite</li>
+      </ul>
+    </div>
+    <aside class="evlog" data-avoid aria-label="Event display">
+      <div class="evlog-head">
+        <span class="evlog-title"><span class="rec" aria-hidden="true"></span>Event display</span>
+        <button class="fire" id="fire" type="button">Fire an event</button>
+      </div>
+      <ol class="evlog-list" id="evlog" aria-hidden="true"></ol>
+      <div class="evlog-legend" id="legend" aria-hidden="true"></div>
+    </aside>
+  </div>
+  <p class="hero-hint" aria-hidden="true">Click the tank · each ring is a push, a read, a run or a signature</p>
+</section>
+
+<!-- ============ PROOF STRIP ============ -->
+<section class="strip" aria-label="Measured numbers">
+  <div class="wrap strip-in">
+    <div class="sx"><b data-count="8" data-suffix=" ms">8 ms</b><span>first 100 commits of git.git, warm</span></div>
+    <div class="sx"><b data-count="630" data-prefix="~" data-suffix=" ms">~630 ms</b><span>warm CI template restore</span></div>
+    <div class="sx"><b data-count="10" data-prefix="~" data-suffix="×">~10×</b><span>faster suite with cache disks</span></div>
+    <div class="sx"><b data-count="0" data-suffix=" ms">0 ms</b><span>memoized, verified test reuse</span></div>
+  </div>
+</section>
+
+<!-- ============ 01 ENGINE ============ -->
+<section class="sec" id="engine" aria-labelledby="engine-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>01 · Engine</p>
+      <h2 id="engine-h">Reads that land<br>before you blink.</h2>
+      <p class="lede">An in-process Rust engine on <code>gitoxide</code> and SQLite answers history, graph lanes, commit details and histogram diffs without shelling out to git. <code>ntr</code> is a drop-in git: anything it doesn’t know, it hands to <code>git</code>.</p>
+    </header>
+    <div class="engine-grid">
+      <figure class="bench panel" id="bench">
+        <figcaption class="panel-top">
+          <span class="pt-title">Git engine benchmarks</span>
+          <span class="pt-meta">Apple Silicon · release build · log scale</span>
+        </figcaption>
+        <div class="bench-axis" aria-hidden="true"><span style="--x:0">1 ms</span><span style="--x:.2386">3</span><span style="--x:.5">10</span><span style="--x:.7386">30</span><span style="--x:1">100 ms</span></div>
+        <ol class="bench-rows">
+          <li style="--v:8;--c:48"><div class="b-lab"><b>First 100 commits</b><span>git.git · 78k commits</span></div><div class="b-bar"><i class="cold"></i><i class="warm"></i></div><div class="b-val"><b>8 ms</b><span>48 ms cold</span></div></li>
+          <li style="--v:21"><div class="b-lab"><b>Search, first 20 hits</b><span>messages, authors &amp; hashes</span></div><div class="b-bar"><i class="warm"></i></div><div class="b-val"><b>21 ms</b><span>warm</span></div></li>
+          <li style="--v:73"><div class="b-lab"><b>Every branch &amp; tag</b><span>with lane &amp; ref resolution</span></div><div class="b-bar"><i class="warm"></i></div><div class="b-val"><b>73 ms</b><span>warm</span></div></li>
+          <li style="--v:3" class="lt"><div class="b-lab"><b>Typical workspace repo</b><span>up to 1.3k commits</span></div><div class="b-bar"><i class="warm"></i></div><div class="b-val"><b>&lt; 3 ms</b><span>switch &amp; search</span></div></li>
+        </ol>
+        <p class="fine">Search hits are checked against <code>git diff --histogram</code> line counts. Paging deep into a long history re-walks from the top: page 200 of git.git takes 230 ms.</p>
+      </figure>
+      <figure class="lanes panel" aria-label="A commit leaves main on a branch and merges back">
+        <figcaption class="panel-top"><span class="pt-title">Graph lanes</span><span class="pt-meta">ntr log --graph</span></figcaption>
+        <svg viewBox="0 0 320 300" class="lanes-svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="trail" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#b9a6f5" stop-opacity="0"/><stop offset="1" stop-color="#e4dcff"/></linearGradient>
+            <radialGradient id="halo"><stop offset="0" stop-color="#b9a6f5" stop-opacity=".55"/><stop offset="1" stop-color="#b9a6f5" stop-opacity="0"/></radialGradient>
+          </defs>
+          <path class="ln-main" d="M70 285 V15"/>
+          <path class="ln-br" id="brpath" d="M70 230 C70 200 150 200 150 170 V110 C150 80 70 80 70 50"/>
+          <path class="ln-br2" d="M150 150 C150 135 220 135 220 115 V95"/>
+          <g class="cm"><circle cx="70" cy="265" r="7"/><circle cx="70" cy="230" r="7"/><circle cx="70" cy="190" r="7"/><circle cx="70" cy="140" r="7"/><circle cx="70" cy="50" r="7"/><circle cx="70" cy="22" r="7"/><circle cx="150" cy="170" r="7"/><circle cx="150" cy="130" r="7"/><circle cx="220" cy="95" r="7"/></g>
+          <circle r="34" fill="url(#halo)"><animateMotion dur="5.5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;1" keySplines=".45 0 .25 1"><mpath href="#brpath"/></animateMotion></circle>
+          <circle r="8" class="particle"><animateMotion dur="5.5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;1" keySplines=".45 0 .25 1"><mpath href="#brpath"/></animateMotion></circle>
+        </svg>
+        <ul class="lane-log" aria-hidden="true">
+          <li><code>a41f9c2</code> Merge feature/lanes</li>
+          <li><code>7d03be1</code> Lanes: assign on walk</li>
+          <li><code>c52e7aa</code> stack: sync child PR</li>
+          <li><code>19b0d44</code> History: page from tip</li>
+        </ul>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 02 REVIEW ============ -->
+<section class="sec" id="review" aria-labelledby="review-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>02 · Review</p>
+      <h2 id="review-h">Read what changed,<br>not what moved.</h2>
+      <p class="lede">Pull requests are parsed, not just diffed: Tree-sitter syntax spans in 10 languages, intra- and cross-file AST move detection, and formatting and import-sort noise folded away.</p>
+    </header>
+    <div class="review-grid">
+      <div class="diff panel" id="diff">
+        <div class="panel-top">
+          <span class="pt-title">PR #14 · Lanes: assign on walk</span>
+          <div class="seg" role="tablist" aria-label="Diff view">
+            <button role="tab" aria-selected="true" data-view="sem">Semantic</button>
+            <button role="tab" aria-selected="false" data-view="raw">Raw</button>
+          </div>
+        </div>
+        <div class="diff-file"><span class="f-ic" aria-hidden="true">◆</span>src/history.rs <span class="f-st"><b class="plus">+3</b> <b class="minus">−1</b> to read</span></div>
+        <div class="diff-body" data-mode="sem">
+          <div class="dl ctx"><i>12</i><code>pub fn page(&amp;self, skip: usize, limit: usize) -&gt; Result&lt;Page&gt; {</code></div>
+          <div class="dl del"><i>13</i><code>    let walk = self.repo.rev_walk([self.head()?]);</code></div>
+          <div class="dl add"><i>13</i><code>    let walk = self.walk_from(self.head()?)?;</code></div>
+          <div class="dl add"><i>14</i><code>    let lanes = Lanes::assign(&amp;walk, limit);</code></div>
+          <div class="dl add"><i>15</i><code>    Ok(Page::new(walk.skip(skip).take(limit), lanes))</code></div>
+          <div class="fold mv"><span>⟲</span><b>fn walk_from</b> moved from <code>src/repo.rs:88</code> · body unchanged</div>
+          <div class="fold nz"><span>⋯</span>import order · 4 lines folded</div>
+          <div class="raw-only">
+            <div class="dl del"><i>1</i><code>use crate::{repo::Repo, page::Page};</code></div>
+            <div class="dl del"><i>2</i><code>use std::collections::HashMap;</code></div>
+            <div class="dl add"><i>1</i><code>use std::collections::HashMap;</code></div>
+            <div class="dl add"><i>2</i><code>use crate::{lanes::Lanes, page::Page, repo::Repo};</code></div>
+            <div class="dl add"><i>88</i><code>fn walk_from(&amp;self, tip: ObjectId) -&gt; Result&lt;Walk&gt; {</code></div>
+            <div class="dl add"><i>89</i><code>    let mut walk = self.repo.rev_walk([tip]);</code></div>
+            <div class="dl add"><i>90</i><code>    walk.sorting(Sorting::ByCommitTime);</code></div>
+            <div class="dl add"><i>91</i><code>    Ok(walk.all()?)</code></div>
+            <div class="dl add"><i>92</i><code>}</code></div>
+            <div class="dl del"><i>—</i><code>src/repo.rs: the same five lines, deleted</code></div>
+          </div>
+        </div>
+        <div class="diff-foot"><span id="diff-count">This diff: <b>4</b> lines to read · 18 raw</span></div>
+      </div>
+      <div class="review-side">
+        <div class="tour panel">
+          <div class="panel-top"><span class="pt-title">Review Tour</span><span class="pt-meta">call-graph order</span></div>
+          <ol class="tour-list">
+            <li class="on"><b>Lanes::assign</b><span>new · called by page</span></li>
+            <li><b>History::page</b><span>changed · 3 lines</span></li>
+            <li><b>walk_from</b><span>moved · unchanged</span></li>
+            <li><b>tests/history.rs</b><span>2 cases</span></li>
+          </ol>
+        </div>
+        <div class="receipt panel">
+          <div class="panel-top"><span class="pt-title">Verification Receipt</span><span class="pt-meta">version 4</span></div>
+          <dl class="rc">
+            <div><dt>Symbols</dt><dd><b class="plus">+1</b> added · 1 changed · 1 moved</dd></div>
+            <div><dt>Lockfiles</dt><dd>unchanged</dd></div>
+            <div><dt>Security paths</dt><dd>none touched</dd></div>
+            <div><dt>Attestations</dt><dd><span class="ok" aria-hidden="true">●</span> 3 verified</dd></div>
+          </dl>
+        </div>
+        <ul class="ticks">
+          <li><b>Interdiffs</b> between every pushed version, so a force-push never loses what a note was written on.</li>
+          <li><b>Stacked PRs</b> with <code>ntr stack</code> — <code>stack sync</code> cascade-rebases the stack.</li>
+          <li><b>Branch rules</b> enforced in the pre-receive hook, with recorded overrides.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 03 CI ============ -->
+<section class="sec" id="ci" aria-labelledby="ci-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>03 · CI on Graviton</p>
+      <h2 id="ci-h">Every job in<br>its own machine.</h2>
+      <p class="lede">Each CI job runs in its own Linux micro-VM on Graviton. Checkouts are <code>clonefile(2)</code> copies, the scheduler packs jobs longest-first with 30 s backfill, and teardown is detached so the slot frees at once.</p>
+    </header>
+
+    <div class="gantt panel" id="gantt">
+      <div class="panel-top">
+        <span class="pt-title">run 12 · ci.yml · push to main</span>
+        <span class="pt-meta">4 VMs · 1 overflow Mac · 1 gate</span>
+      </div>
+      <div class="g-legend" aria-hidden="true">
+        <span><i class="k-ck"></i>clonefile checkout</span><span><i class="k-ws"></i>.vzsave warm restore</span><span><i class="k-run"></i>steps</span><span><i class="k-td"></i>detached teardown</span><span><i class="k-fz"></i>frozen on fail</span>
+      </div>
+      <div class="g-scroll"><div class="g-rows" aria-hidden="true">
+        <div class="g-row"><span class="g-lane">vm · 1</span><div class="g-track">
+          <div class="job" style="--s:0;--d:46"><i class="ck" style="--w:3"></i><i class="ws" style="--w:5"></i><i class="run"></i><b>test · stable</b></div>
+          <div class="td" style="--s:46;--d:7"></div>
+          <div class="job" style="--s:47;--d:30"><i class="ck" style="--w:5"></i><i class="ws" style="--w:8"></i><i class="run"></i><b>build</b></div>
+        </div></div>
+        <div class="g-row"><span class="g-lane">vm · 2</span><div class="g-track">
+          <div class="job fail" style="--s:0;--d:38"><i class="ck" style="--w:3"></i><i class="ws" style="--w:6"></i><i class="run"></i><b>test · nightly</b></div>
+          <div class="frz" style="--s:38;--d:40"><b>❄ frozen · ntr run attach 12 -j test</b></div>
+        </div></div>
+        <div class="g-row"><span class="g-lane">vm · 3</span><div class="g-track">
+          <div class="job" style="--s:1;--d:16"><i class="ck" style="--w:10"></i><i class="ws" style="--w:18"></i><i class="run"></i><b>lint</b></div>
+          <div class="td" style="--s:17;--d:6"></div>
+          <div class="job" style="--s:18;--d:24"><i class="ck" style="--w:6"></i><i class="ws" style="--w:10"></i><i class="run"></i><b>bench</b></div>
+          <div class="td" style="--s:42;--d:6"></div>
+          <div class="job memo" style="--s:43;--d:1.2"><b>docs · memoized · 0 ms</b></div>
+        </div></div>
+        <div class="g-row"><span class="g-lane">mac · 2</span><div class="g-track">
+          <div class="job ovf" style="--s:6;--d:30"><i class="ck" style="--w:5"></i><i class="ws" style="--w:9"></i><i class="run"></i><b>e2e · overflow</b></div>
+        </div></div>
+        <div class="g-row"><span class="g-lane">gate</span><div class="g-track">
+          <div class="job gate" style="--s:78;--d:20"><b>deploy · production · Face ID</b></div>
+        </div></div>
+        <div class="g-head" aria-hidden="true"></div>
+      </div></div>
+      <p class="fine">An illustration of one run, not a measurement. <code>mac · 2</code> is a paired desktop Mac taking overflow with <code>--graviton-workers</code>.</p>
+    </div>
+
+    <div class="ci-cards">
+      <article class="cc panel" id="cachecard">
+        <p class="cc-k">Persistent <code>/dev/vdc</code> cache disks</p>
+        <div class="cc-race" aria-label="vault.rs suite went from 44.73 seconds to 4.40 seconds">
+          <div class="race"><span>before</span><div class="r-bar"><i style="--w:1"></i></div><b>44.73 s</b></div>
+          <div class="race now"><span>cache disk</span><div class="r-bar"><i style="--w:.0984"></i></div><b>4.40 s</b></div>
+        </div>
+        <p class="cc-d">A sparse 64 GiB ext4 disk at <code>/cache</code>, isolated between protected branches and pull requests. Cargo, npm, pnpm, Go, pip and uv caches at block speed.</p>
+      </article>
+      <article class="cc panel">
+        <p class="cc-k">Warm templates</p>
+        <p class="cc-big">~630<small>ms</small></p>
+        <p class="cc-d">A secret-free <code>setup:</code> is snapshotted with its RAM into a <code>.vzsave</code>, so toolchains and databases come back pre-warmed.</p>
+      </article>
+      <article class="cc panel">
+        <p class="cc-k">Memoize</p>
+        <p class="cc-big">0<small>ms</small></p>
+        <p class="cc-d">Opt in with <code>memoize: true</code> and a job whose inputs already passed reuses the verified, Ed25519-signed result.</p>
+      </article>
+      <article class="cc panel">
+        <p class="cc-k">Snapshot-on-fail</p>
+        <pre class="cc-term"><code><span class="pr">$</span> ntr -r myapp run attach 12 -j test
+<span class="dim">attached to frozen VM · test · step 3</span>
+<span class="pr">root@ntr-12-test:/workspace#</span> <span class="cur"></span></code></pre>
+        <p class="cc-d">Mark a step <code>snapshot-on-fail: true</code> and the failed VM’s memory and disk are frozen for you to open later.</p>
+      </article>
+    </div>
+
+    <div class="where panel">
+      <div class="panel-top"><span class="pt-title">Where jobs run</span><span class="pt-meta">runs-on</span></div>
+      <div class="where-grid">
+        <div><code>graviton</code><b>default</b><p>A Linux arm64 VM per job on the server or the <code>--graviton-workers</code> pool, with cache disk, <code>.vzsave</code> and services.</p></div>
+        <div><code>host</code><b>macOS</b><p>The server’s own macOS, as processes, for Xcode, signing and simulators. Off unless <code>--host-executor</code>.</p></div>
+        <div><code>nexus</code><b>Windows &amp; GPU</b><p>A Nexus node, for Windows and GPU workers. Neutrino refuses to send these jobs secrets.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 04 WORKFLOWS ============ -->
+<section class="sec" id="workflows" aria-labelledby="wf-h">
+  <div class="wrap wf-grid">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>04 · Workflows</p>
+      <h2 id="wf-h">Actions-shaped.<br>Nothing to learn.</h2>
+      <p class="lede">Workflows live in <code>.neutrino/workflows/*.yml</code> with <code>run:</code> steps only — checkout is built in. Matrices, <code>needs</code>, <code>if</code>, services, caches, artifacts, environments and concurrency all carry over.</p>
+      <ul class="ticks">
+        <li><code>uses:</code> is refused, so every step is a command you can read.</li>
+        <li>Merging into <code>main</code> can require <code>ci</code> to pass: <code>ntr rules set main --check ci</code>.</li>
+        <li>Deploys to an environment wait for an approval, signed on your iPhone.</li>
+      </ul>
+    </header>
+    <div class="code panel">
+      <div class="panel-top"><span class="pt-title">.neutrino/workflows/ci.yml</span><button class="copy" type="button" data-copy="wf">Copy</button></div>
+<pre id="wf"><code><span class="k">name</span>: ci
+<span class="k">on</span>:
+  <span class="k">push</span>: { <span class="k">branches</span>: [main] }
+  <span class="k">pull_request</span>: {}
+  <span class="k">workflow_dispatch</span>: {}
+<span class="k">jobs</span>:
+  <span class="k">test</span>:
+    <span class="k">image</span>: rust:1.85               <span class="c"># runs-on: graviton is the default</span>
+    <span class="k">resources</span>: { <span class="k">cpus</span>: 4, <span class="k">memory</span>: 6G }
+    <span class="k">timeout-minutes</span>: 20
+    <span class="k">strategy</span>: { <span class="k">matrix</span>: { <span class="k">toolchain</span>: [stable, nightly] } }
+    <span class="k">steps</span>:
+      - <span class="k">run</span>: cargo test --workspace
+      - <span class="k">name</span>: Clean up
+        <span class="k">if</span>: failure()
+        <span class="k">run</span>: echo <span class="s">"${{ matrix.toolchain }} failed"</span></code></pre>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 05 TRUST ============ -->
+<section class="sec" id="trust" aria-labelledby="trust-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>05 · Vault &amp; provenance</p>
+      <h2 id="trust-h">Sealed secrets.<br>Signed history.</h2>
+      <p class="lede">Secrets are sealed under a master key kept in the server’s login Keychain. Merges, CI runs and approvals leave signed attestations in the repository itself.</p>
+    </header>
+    <div class="trust-grid">
+      <article class="tc panel">
+        <div class="tc-vis seal" aria-hidden="true">
+          <svg viewBox="0 0 200 120"><g class="seal-rings"><circle cx="100" cy="60" r="44"/><circle cx="100" cy="60" r="34"/><circle cx="100" cy="60" r="24"/></g><rect x="88" y="52" width="24" height="20" rx="4"/><path d="M93 52 v-6 a7 7 0 0 1 14 0 v6"/></svg>
+        </div>
+        <h3>XChaCha20-Poly1305 vault</h3>
+        <p>Each secret is bound to its name and scope, so a sealed value can’t be moved to another. Values are masked in logs — plaintext, base64 and per-line, even across chunk boundaries.</p>
+        <code class="tc-cmd">ntr secret list   # names only</code>
+      </article>
+      <article class="tc panel">
+        <div class="tc-vis jit" aria-hidden="true">
+          <svg viewBox="0 0 200 120"><circle class="jit-track" cx="100" cy="60" r="40"/><circle class="jit-arc" cx="100" cy="60" r="40"/><text x="100" y="56" text-anchor="middle">jit_token</text><text x="100" y="74" text-anchor="middle" class="t2">ttl 900 s</text></svg>
+        </div>
+        <h3>Just-in-time tokens</h3>
+        <p><code>jit_token</code> secrets purge themselves when the environment’s job finishes. A break-glass reveal is audited, and on iPhone it asks for Face ID.</p>
+        <code class="tc-cmd">ntr secret set KEY --jit --ttl 900</code>
+      </article>
+      <article class="tc panel">
+        <div class="tc-vis att" aria-hidden="true">
+          <svg viewBox="0 0 200 120"><path class="att-line" d="M20 60 H180"/><g class="att-c"><circle cx="40" cy="60" r="7"/><circle cx="80" cy="60" r="7"/><circle cx="120" cy="60" r="7"/><circle cx="160" cy="60" r="7"/></g><g class="att-s"><path d="M80 48 l-6 -14 h12z"/><path d="M120 48 l-6 -14 h12z"/><path d="M160 48 l-6 -14 h12z"/></g></svg>
+        </div>
+        <h3>SLSA L3 provenance</h3>
+        <p>Ed25519 and Secure Enclave signatures for merges, runs and approvals, stored under <code>refs/neutrino/attestations/&lt;sha&gt;</code> where git can carry them.</p>
+        <code class="tc-cmd">ntr provenance verify HEAD</code>
+      </article>
+    </div>
+    <p class="fine center">The database is snapshotted every night after 03:30 UTC and the last 14 are kept; secrets in a snapshot stay sealed, and the recovery code from <code>ntr vault setup</code> opens them.</p>
+  </div>
+</section>
+
+<!-- ============ 06 IPHONE ============ -->
+<section class="sec" id="iphone" aria-labelledby="iphone-h">
+  <div class="wrap phone-grid">
+    <div class="phone-stage">
+      <div class="phone" id="phone">
+        <div class="ph-island" aria-hidden="true"></div>
+        <div class="ph-screen">
+          <div class="ph-status" aria-hidden="true"><span>9:41</span><span>●●● ◔</span></div>
+          <p class="ph-title">Inbox</p>
+          <div class="ph-kpis" aria-hidden="true"><div><b>1</b><span>Waiting</span></div><div><b>2</b><span>Ready</span></div><div><b>5</b><span>Open PRs</span></div><div><b>3</b><span>Runs</span></div></div>
+          <div class="ph-gate" id="gate">
+            <div class="g-top"><span class="g-env">production</span><span class="g-st" id="gate-st">Waiting for approval</span></div>
+            <p class="g-what">deploy · myapp · run 12</p>
+            <p class="g-sub">needs build · main @ a41f9c2</p>
+            <div class="g-btns">
+              <button type="button" class="gb ok" id="approve">Approve</button>
+              <button type="button" class="gb no" id="decline">Turn down</button>
+            </div>
+            <div class="faceid" aria-hidden="true">
+              <svg viewBox="0 0 64 64"><path class="fi-frame" d="M6 20V12a6 6 0 0 1 6-6h8M44 6h8a6 6 0 0 1 6 6v8M58 44v8a6 6 0 0 1-6 6h-8M20 58h-8a6 6 0 0 1-6-6v-8"/><path class="fi-face" d="M22 24v4M42 24v4M32 24v12h-3M24 44c4 4 12 4 16 0"/><path class="fi-ok" d="M20 33l8 8 16-17"/></svg>
+            </div>
+          </div>
+          <div class="ph-list" aria-hidden="true">
+            <div class="pl"><span class="dot mint"></span><b>#14 Lanes: assign on walk</b><span>ready to merge</span></div>
+            <div class="pl"><span class="dot lav"></span><b>#13 stack: sync child PR</b><span>review tour · 4 stops</span></div>
+            <div class="pl"><span class="dot rose"></span><b>run 11 · test · nightly</b><span>failed · frozen VM</span></div>
+          </div>
+          <div class="ph-tabs" aria-hidden="true"><span class="on">Inbox</span><span>Repos</span><span>CI</span><span>Server</span></div>
+        </div>
+      </div>
+      <p class="phone-note" id="gate-note" role="status" aria-live="polite">Try it: approve the deploy.</p>
+    </div>
+    <div>
+      <header class="sec-head">
+        <p class="kicker"><span class="ring" aria-hidden="true"></span>06 · iPhone</p>
+        <h2 id="iphone-h">Approve the deploy<br>with your face.</h2>
+        <p class="lede">Merges, deploy approvals, cancels and secret reveals are signed with your iPhone’s Secure Enclave P-256 key, after Face ID.</p>
+      </header>
+      <dl class="tabs4">
+        <div><dt>Inbox</dt><dd>Live counts, Face ID deploy gates, pull requests ready to merge, recent runs.</dd></div>
+        <div><dt>Repos</dt><dd>Code, commits with provenance checks, pull requests with tours, interdiffs and inline notes.</dd></div>
+        <div><dt>CI</dt><dd>Graviton host telemetry, run filters, step logs you can follow, artifacts to share.</dd></div>
+        <div><dt>Server</dt><dd>Daemon status, Secure Enclave status, and the vault of secrets, variables and environments.</dd></div>
+      </dl>
+      <p class="fine">Pushes carry only “Something needs you” and an opaque id; the phone fetches the real text over pinned TLS, so repository names and branches never pass through Apple. Home Screen and Lock Screen widgets deep-link into pull requests and runs.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 07 MOVE IN ============ -->
+<section class="sec" id="move" aria-labelledby="move-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>07 · Moving in</p>
+      <h2 id="move-h">Bring your repos.<br>Keep GitHub in sync.</h2>
+      <p class="lede"><code>ntr import</code> copies a repository’s branches and tags onto your server, then mirrors every push back to where it came from — so GitHub holds a full copy that’s at most a push behind.</p>
+    </header>
+    <div class="mirror panel" aria-label="Your Mac server pushes to GitHub; commits only on GitHub are never overwritten">
+      <div class="m-node home"><span class="m-k">your server</span><b>~/.neutrino/repos</b><small>origin · every push lands here</small></div>
+      <div class="m-wire" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="m-node gh"><span class="m-k">github</span><b>mirror</b><small>updated after each push</small></div>
+      <ul class="m-rules">
+        <li><span class="ok" aria-hidden="true">●</span><span>A copy never overwrites what only GitHub has; that branch waits and the mirror tells you what to run.</span></li>
+        <li><span class="ok" aria-hidden="true">●</span><span>Every update is leased on what the copy saw, so a racing push fails the copy instead of being lost.</span></li>
+        <li><span class="ok" aria-hidden="true">●</span><span><code>scripts/move-in.sh</code> moves a whole working copy and keeps GitHub as the <code>github</code> remote.</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 08 COMPARE ============ -->
+<section class="sec" id="compare" aria-labelledby="compare-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>08 · Compare</p>
+      <h2 id="compare-h">How Neutrino compares.</h2>
+    </header>
+    <div class="tbl-wrap panel" tabindex="0" role="region" aria-label="Comparison table, scrolls sideways">
+      <table class="tbl">
+        <thead><tr><th scope="col"></th><th scope="col" class="me">Neutrino</th><th scope="col">GitHub + Actions</th><th scope="col">Gitea / Forgejo</th><th scope="col">GitLab self-hosted</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Footprint</th><td class="me">One Rust daemon (gitoxide + SQLite) and native SwiftUI apps</td><td>Cloud SaaS</td><td>Go monolith + web UI</td><td>Rails, PostgreSQL, Redis, Gitaly, runners</td></tr>
+          <tr><th scope="row">CI isolation</th><td class="me">A Graviton micro-VM per job, by default</td><td>Cloud VMs, metered minutes</td><td>Docker or host runners</td><td>Docker or Kubernetes runners</td></tr>
+          <tr><th scope="row">Native apps</th><td class="me">macOS (⌘K, diff, stacks) + 4-tab iOS app + widgets</td><td>GitHub Mobile + web</td><td>Community / web</td><td>Web UI</td></tr>
+          <tr><th scope="row">Approvals</th><td class="me">Secure Enclave P-256 + Face ID per merge, deploy, reveal</td><td>Password / WebAuthn session</td><td>Web session / MFA</td><td>Web session / MFA</td></tr>
+          <tr><th scope="row">Review</th><td class="me">AST moves, Review Tour, Verification Receipts, stacks, interdiffs</td><td>Basic diffs; stacks via third parties</td><td>Basic diffs</td><td>Basic diffs</td></tr>
+          <tr><th scope="row">Build caches</th><td class="me"><code>/dev/vdc</code> disks, <code>.vzsave</code> snapshots, sccache/CAS proxy</td><td>External Actions cache</td><td>Manual setup</td><td>External S3/GCS cache</td></tr>
+          <tr><th scope="row">Debugging a failure</th><td class="me">Freeze the failed VM, <code>ntr run attach</code></td><td>SSH action plugins</td><td>Manual debug steps</td><td>Web terminal during a live job</td></tr>
+          <tr><th scope="row">Mirrors &amp; backups</th><td class="me">Safe auto mirror + nightly SQLite snapshots</td><td>—</td><td>Pull/push mirror</td><td>Pull/push mirror</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 09 START ============ -->
+<section class="sec start" id="start" aria-labelledby="start-h">
+  <div class="start-rings" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+  <div class="wrap">
+    <header class="sec-head center">
+      <p class="kicker"><span class="ring" aria-hidden="true"></span>09 · Get started</p>
+      <h2 id="start-h">Any always-on Mac<br>is a forge.</h2>
+    </header>
+    <div class="qs panel">
+      <div class="seg qs-tabs" role="tablist" aria-label="Quick start">
+        <button role="tab" aria-selected="true" aria-controls="qs-server" id="t-server">Server</button>
+        <button role="tab" aria-selected="false" aria-controls="qs-move" id="t-move">Move in</button>
+        <button role="tab" aria-selected="false" aria-controls="qs-pr" id="t-pr">Pull requests</button>
+        <button role="tab" aria-selected="false" aria-controls="qs-vault" id="t-vault">Vault</button>
+      </div>
+<pre role="tabpanel" id="qs-server" aria-labelledby="t-server"><code>scripts/install-launch-agent.sh --server   <span class="c"># neutrinod --server at login</span>
+ntr pair                                   <span class="c"># a one-time code and the server's fingerprint</span>
+ntr host myapp                             <span class="c"># or let the app create repos when publishing</span>
+ntr devices                                <span class="c"># paired devices</span></code></pre>
+<pre role="tabpanel" id="qs-move" aria-labelledby="t-move" hidden><code>ntr import flux --from git@github.com:you/flux.git   <span class="c"># on the server</span>
+ntr mirror                                           <span class="c"># each mirror: ok, pending or failing</span>
+scripts/move-in.sh ~/code/flux ~/code/nexus          <span class="c"># on the MacBook</span></code></pre>
+<pre role="tabpanel" id="qs-pr" aria-labelledby="t-pr" hidden><code>ntr -r myapp pr create feature -t "Add the thing"
+ntr -r myapp pr note 1 src/main.rs 42 "Why this?"
+ntr -r myapp stack sync 1                  <span class="c"># cascade-rebase the stack</span>
+ntr -r myapp pr merge 1 -s squash -d</code></pre>
+<pre role="tabpanel" id="qs-vault" aria-labelledby="t-vault" hidden><code>ntr vault setup                            <span class="c"># once: prints the recovery code</span>
+ntr -r myapp env set production --approval --branch main
+ntr -r myapp secret reveal DEPLOY_TOKEN    <span class="c"># audited; Face ID on iOS</span>
+ntr -r myapp provenance verify HEAD</code></pre>
+      <div class="qs-foot">
+        <span>Pushes and fetches go over SSH to <code>~/.neutrino/repos</code>; paired apps talk to the server over TLS on port 7844.</span>
+        <a class="btn" href="https://github.com/razeenwasif/Neutrino#running-it" rel="noopener">Full guide <span aria-hidden="true">↗</span></a>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand"><img src="icon.svg" alt="" width="28" height="28"><span>Neutrino</span><small>Your own forge, at home.</small></div>
+    <nav class="foot-links" aria-label="Footer">
+      <a href="https://github.com/razeenwasif/Neutrino" rel="noopener">GitHub ↗</a>
+      <a href="https://github.com/razeenwasif/Neutrino/blob/main/docs/ARCHITECTURE.md" rel="noopener">Architecture ↗</a>
+      <a href="https://particles-razeenwasif.web.app/#neutrino" rel="noopener">Particles family ↗</a>
+    </nav>
+  </div>
+</footer>
+
+<script type="module" src="main.js"></script>
+</body>
+</html>
